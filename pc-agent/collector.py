@@ -1052,6 +1052,13 @@ def next_run_text(minutes: float) -> str:
 
 
 def main(argv: Optional[list] = None) -> int:
+    # 콘솔 인코딩(cp949·cp1252 등)에서 표현 못 하는 글자 때문에 멈추지 않게 — argparse 보다 먼저
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
     parser = argparse.ArgumentParser(description="오픈카톡 자동 수집기 (PC 에이전트)")
     parser.add_argument("--once", action="store_true", help="한 번만 수집하고 종료")
     parser.add_argument("--setup", action="store_true", help="설정(config.json)을 새로 만들기")
@@ -1061,13 +1068,6 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--config", default="", help="다른 설정 파일 경로")
     parser.add_argument("--verbose", action="store_true", help="자세한 로그")
     args = parser.parse_args(argv)
-
-    # 콘솔 인코딩(cp949 등)에서 표현 못 하는 글자 때문에 멈추지 않게
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors="replace")
-        except Exception:  # noqa: BLE001
-            pass
 
     setup_logging(args.verbose)
 
