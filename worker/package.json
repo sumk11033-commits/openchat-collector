@@ -1,0 +1,17 @@
+{
+  "name": "openchat-collector-worker",
+  "private": true,
+  "version": "1.0.0",
+  "description": "오픈카톡 수집기 Worker (Cloudflare Workers + D1)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "d1:create": "wrangler d1 create openchat-collector-db",
+    "d1:schema": "wrangler d1 execute openchat-collector-db --remote --file=./schema.sql",
+    "secret": "wrangler secret put INGEST_TOKEN"
+  },
+  "devDependencies": {
+    "wrangler": "^4.42.0"
+  }
+}

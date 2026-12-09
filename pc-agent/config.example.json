@@ -1,0 +1,16 @@
+{
+  "_안내": "이 파일을 config.json 으로 복사한 뒤 값을 채우세요. 빈 칸만 채우면 됩니다.",
+  "worker_url": "https://openchat-collector.내계정.workers.dev",
+  "ingest_token": "GitHub Secrets 의 INGEST_TOKEN 과 같은 값",
+  "room_title_keyword": "서충주",
+  "room_name": "",
+  "interval_minutes": 10,
+  "idle_seconds_before_capture": 5,
+  "idle_max_wait_seconds": 60,
+  "export_dir": "./exports",
+  "chunk_size": 100,
+  "max_lines_per_run": 5000,
+  "save_dialog_timeout_seconds": 25,
+  "overwrite_confirm": true,
+  "state_file": "./state.json"
+}

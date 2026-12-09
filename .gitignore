@@ -1,0 +1,25 @@
+# 비밀·개인 설정 (절대 올리지 마세요)
+config.json
+pc-agent/config.json
+state.json
+pc-agent/state.json
+exports/
+pc-agent/exports/
+collector.log
+collector.log.*
+.dev.vars
+.wrangler/
+
+# 빌드 부산물
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+.venv/
+venv/
+node_modules/
+d1.json
+d1.err
+deploy.log
+*.tmp
