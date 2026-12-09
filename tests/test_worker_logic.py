@@ -9,6 +9,13 @@ import json
 import sys
 from pathlib import Path
 
+# CI(Windows 러너)의 cp1252 콘솔에서도 한국어 출력이 깨지거나 멈추지 않게
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
 try:
     import quickjs
 except ImportError:  # quickjs 가 없으면 건너뜀 (CI 에서는 설치함)
