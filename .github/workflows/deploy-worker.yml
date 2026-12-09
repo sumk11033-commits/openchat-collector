@@ -1,0 +1,228 @@
+name: Deploy Worker (Cloudflare)
+
+# main 에 worker/ 가 바뀌면 자동으로 Worker 를 배포하고 D1 을 준비합니다.
+# 필요한 GitHub Secrets 3개가 없으면 '실패' 대신 '건너뜀' 으로 표시하고 안내만 남깁니다.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'worker/**'
+      - 'tests/test_worker_logic.py'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  test-worker-logic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install quickjs
+      - name: Worker 로직 테스트 (Node 없이 가짜 D1 로 확인)
+        run: python tests/test_worker_logic.py
+
+  deploy:
+    needs: test-worker-logic
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Secrets 확인
+        id: secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INGEST: ${{ secrets.INGEST_TOKEN }}
+        run: |
+          missing=""
+          [ -z "$CF_TOKEN" ] && missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -z "$CF_ACCOUNT" ] && missing="$missing CLOUDFLARE_ACCOUNT_ID"
+          [ -z "$INGEST" ] && missing="$missing INGEST_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "## 배포를 건너뛰었습니다"
+              echo ""
+              echo "아래 GitHub Secrets 가 아직 등록되지 않았습니다:"
+              echo ""
+              echo '```'
+              echo "$missing" | tr ' ' '\n' | sed '/^$/d'
+              echo '```'
+              echo ""
+              echo "저장소 → **Settings → Secrets and variables → Actions → New repository secret** 에서 등록한 뒤"
+              echo "**Actions → Deploy Worker (Cloudflare) → Run workflow** 를 누르면 배포됩니다."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Secrets 미등록:$missing — 배포를 건너뜁니다(README 1·2단계 참고)"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Wrangler 준비
+        if: steps.secrets.outputs.ready == 'true'
+        run: npm install --no-audit --no-fund
+
+      - name: D1 데이터베이스 준비 (없으면 만들고 id 를 wrangler.toml 에 채움)
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npx wrangler d1 list --json > d1.json 2>d1.err || { cat d1.err; exit 1; }
+
+          get_id() {
+            node -e '
+              const fs = require("fs");
+              let raw = fs.readFileSync("d1.json", "utf8");
+              const i = raw.indexOf("[");
+              if (i < 0) { console.log(""); process.exit(0); }
+              let list = [];
+              try { list = JSON.parse(raw.slice(i)); } catch (e) { console.log(""); process.exit(0); }
+              const hit = list.find((d) => d && d.name === "openchat-collector-db");
+              console.log(hit ? (hit.uuid || hit.id || "") : "");
+            '
+          }
+
+          DB_ID="$(get_id)"
+          if [ -z "$DB_ID" ]; then
+            echo "D1 데이터베이스가 없어 새로 만듭니다: openchat-collector-db"
+            npx wrangler d1 create openchat-collector-db
+            npx wrangler d1 list --json > d1.json
+            DB_ID="$(get_id)"
+          else
+            echo "이미 있는 D1 데이터베이스를 사용합니다: $DB_ID"
+          fi
+
+          if [ -z "$DB_ID" ]; then
+            echo "::error::D1 database_id 를 확인하지 못했습니다."
+            exit 1
+          fi
+
+          DB_ID="$DB_ID" node -e '
+            const fs = require("fs");
+            const id = process.env.DB_ID;
+            let s = fs.readFileSync("wrangler.toml", "utf8");
+            s = s.replace(/database_id\s*=\s*"[^"]*"/, "database_id = \"" + id + "\"");
+            fs.writeFileSync("wrangler.toml", s);
+          '
+          grep -n 'database_id' wrangler.toml || true
+          echo "database_id = $DB_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 스키마 적용 (여러 번 실행해도 안전)
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 execute openchat-collector-db --remote --file=./schema.sql -y
+
+      - name: INGEST_TOKEN secret 등록
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+        run: printf '%s' "$INGEST_TOKEN" | npx wrangler secret put INGEST_TOKEN
+
+      - name: Worker 배포
+        if: steps.secrets.outputs.ready == 'true'
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx wrangler deploy 2>&1 | tee deploy.log
+          URL="$(grep -Eo 'https://[a-zA-Z0-9._-]+\.workers\.dev' deploy.log | head -n1 || true)"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          if [ -n "$URL" ]; then
+            {
+              echo "## Worker 배포 완료"
+              echo ""
+              echo "Worker 주소: \`$URL\`"
+              echo ""
+              echo "PC 의 config.json 에 넣을 값:"
+              echo '```json'
+              echo "\"worker_url\": \"$URL\""
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: 배포 확인 (health + ingest + messages + stats)
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+          BASE: ${{ steps.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BASE" ]; then
+            echo "::error::Worker 주소를 배포 로그에서 찾지 못해 확인을 건너뜁니다."
+            exit 1
+          fi
+
+          echo "GET $BASE/health"
+          curl -fsS --retry 5 --retry-delay 2 "$BASE/health" | tee health.json
+
+          echo "POST $BASE/ingest (토큰 없이 → 401 이어야 정상)"
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/ingest" -H 'Content-Type: application/json' -d '{"room":"자가점검","lines":["x"]}')"
+          [ "$code" = "401" ] || { echo "::error::토큰 없이 보냈는데 401 이 아닙니다 ($code)"; exit 1; }
+
+          STAMP="${GITHUB_RUN_ID:-local}-$(date +%s)"
+
+          echo "POST $BASE/ingest (정상 토큰)"
+          curl -fsS -X POST "$BASE/ingest" \
+            -H "Authorization: Bearer $INGEST_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"room\":\"자가점검\",\"lines\":[\"배포 확인 1 $STAMP\",\"배포 확인 2 $STAMP\"]}" | tee ingest.json
+
+          echo "POST $BASE/ingest (같은 내용 재전송 → inserted 0)"
+          curl -fsS -X POST "$BASE/ingest" \
+            -H "Authorization: Bearer $INGEST_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"room\":\"자가점검\",\"lines\":[\"배포 확인 1 $STAMP\",\"배포 확인 2 $STAMP\"]}" | tee ingest2.json
+
+          echo "GET $BASE/messages"
+          curl -fsS "$BASE/messages?room=%EC%9E%90%EA%B0%80%EC%A0%90%EA%B2%80&limit=10" \
+            -H "Authorization: Bearer $INGEST_TOKEN" | tee messages.json
+
+          echo "GET $BASE/stats"
+          curl -fsS "$BASE/stats" -H "Authorization: Bearer $INGEST_TOKEN" | tee stats.json
+
+          python3 - <<'PY'
+          import json
+          health = json.load(open("health.json"))
+          first = json.load(open("ingest.json"))
+          second = json.load(open("ingest2.json"))
+          messages = json.load(open("messages.json"))
+          stats = json.load(open("stats.json"))
+          assert health["ok"] is True, health
+          assert first["inserted"] == 2, first
+          assert second["inserted"] == 0, second
+          assert messages["count"] >= 2, messages
+          assert stats["total_messages"] >= 2, stats
+          print("배포 확인 통과:", {"inserted": first["inserted"], "재전송_inserted": second["inserted"], "messages": messages["count"]})
+          PY
+
+      - name: 자가점검 데이터 정리
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 execute openchat-collector-db --remote -y --command "DELETE FROM messages WHERE room = '자가점검'"
