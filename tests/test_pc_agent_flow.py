@@ -603,7 +603,27 @@ try:
                 b"OpenChatCollector.exe" in body13 and "김지훈".encode("utf-8") not in body13,
                 body13[:200],
             )
-            check("한글 경로: chcp 65001 없이 로캘 인코딩으로 쓴다", b"chcp" not in body13.lower() and body13.startswith(b"@echo off"), body13[:120])
+            # 한글 Windows(cp949)에서는 chcp 없이, 영문 Windows 에서는 UTF-8 + chcp 65001 로 쓴다
+            _enc13 = C.batch_file_encoding()
+            if C.UPDATE_BATCH_CHCP_UTF8.encode() in body13:
+                try:
+                    body13.decode("utf-8")
+                    _utf8_ok13 = True
+                except UnicodeDecodeError:
+                    _utf8_ok13 = False
+                check("한글 경로: UTF-8 로 썼으면 chcp 65001 과 함께", _utf8_ok13, body13[:80])
+            else:
+                try:
+                    _locale13 = body13.decode(_enc13)
+                    _locale_ok13 = "김지훈" not in _locale13
+                except (UnicodeDecodeError, LookupError):
+                    _locale_ok13 = False
+                check("한글 경로: 로캘 인코딩 본문이면 chcp 없이 그 인코딩으로 읽힘", _locale_ok13, (_enc13, body13[:80]))
+            check(
+                "한글 경로: 어느 쪽이든 @echo off 로 시작하고 cd /d 로 폴더를 고정한다",
+                body13.startswith(b"@echo off") and b'cd /d "%~dp0"' in body13,
+                body13[:80],
+            )
             check("한글 경로: 배치가 같은 폴더면 move /y 로 파일명만 바꾼다", b'move /y "%NEWFILE%" "%TARGET%"' in body13)
         finally:
             _sp13.Popen = _saved_popen13
