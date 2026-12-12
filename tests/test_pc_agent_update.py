@@ -301,7 +301,7 @@ def run_checks() -> list:
     saved_last_check = C._last_update_check
 
     # ---------------------------------------------------------------- 기본 값·해시
-    check("버전 1.2.3", C.VERSION == "1.2.3", C.VERSION)
+    check("버전 1.2.4", C.VERSION == "1.2.4", C.VERSION)
     # ---------------------------------------------------------------- 배치 인코딩 (v1.2.3)
     if os.name == "nt" or C.IS_WINDOWS:
         check("배치 인코딩: Windows 면 로캘 코드페이지(cp949/mbcs)", C.batch_file_encoding().lower().replace("_", "-") not in ("utf-8", "utf8"), C.batch_file_encoding())

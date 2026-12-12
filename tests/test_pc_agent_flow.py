@@ -461,7 +461,7 @@ _up_fake = _update_mod.FakeHTTP()
 sys.modules["requests"] = _up_fake
 _saved_last_check = C._last_update_check
 
-check("버전 1.2.3", C.VERSION == "1.2.3", C.VERSION)
+check("버전 1.2.4", C.VERSION == "1.2.4", C.VERSION)
 _hint_line = f"다음 수집: {C.next_run_text(30)} (약 30분 뒤) — 창을 닫지 마세요. {C.CONSOLE_UPDATE_HINT}"
 check("대기 안내 줄에 u/restart 안내 포함", "'u' 또는 'restart'" in _hint_line and "Enter" in _hint_line, _hint_line)
 
@@ -631,6 +631,16 @@ try:
             C.batch_file_encoding = _saved_enc13
 except Exception as exc:  # noqa: BLE001
     check("한글 사용자 폴더 자동 업데이트(v1.2.3)", False, repr(exc))
+
+# ---- 14회차: '대화 내보내기' 완료 팝업 자동 닫기 (v1.2.4)
+#      검증을 별도 파일(test_pc_agent_popup.py)에서 그대로 불러 함께 돌린다.
+_popup_path = Path(__file__).resolve().parent / "test_pc_agent_popup.py"
+_spec_popup = importlib.util.spec_from_file_location("test_pc_agent_popup", str(_popup_path))
+_popup_mod = importlib.util.module_from_spec(_spec_popup)
+_spec_popup.loader.exec_module(_popup_mod)
+popup_results = _popup_mod.run_checks()
+results.extend(popup_results)
+check("완료 팝업 자동 정리 검증도 함께 돌았음(20개 이상)", len(popup_results) >= 20, len(popup_results))
 
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:

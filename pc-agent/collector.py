@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.3
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.4
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+대화 내보내기 완료 팝업 자동 닫기 (v1.2.4)
+------------------------------------------
+  · 카카오톡은 대화를 저장한 뒤  `대화 내보내기` (`100% 완료되었습니다.` `[폴더열기]` `[확인]`)
+    팝업을 띄웁니다. 이 팝업이 뜬 채로 남아 있으면 카카오톡이 다른 방 창으로 포커스를
+    넘겨주지 않아 다음 방부터 모두 실패했습니다.
+  · 이제 수집 회차를 시작할 때·방 창에 포커스를 줄 때(실패하면 다시)·저장이 끝난 직후에
+    `dismiss_kakao_export_popups()` 가 그 팝업을 찾아 `[확인]` 클릭 → `WM_CLOSE` → `Enter` → `Esc`
+    순서로 닫습니다. 하나도 통하지 않아도 수집은 그대로 계속합니다.
+  · 방 창(채팅방)·카카오톡 메인 창·저장 대화상자·덮어쓰기 확인창은 절대 건드리지 않습니다.
+  · 여러 방을 돌릴 때 '나와의 채팅'(내 이름방) 같은 방을 빼려면 config.json 의
+    `exclude_room_keywords` 에 그 이름을 적어 두세요. (예: "김지훈")
 
 한글 사용자 폴더 대응 (v1.2.3)
 ------------------------------
@@ -99,7 +111,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -107,7 +119,15 @@ SW_SHOW = 5
 SW_RESTORE = 9
 GA_ROOT = 2
 VK_MENU = 0x12  # Alt 키 — 포커스 잠금(ForegroundLockTimeout)을 푸는 데 쓴다
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
 KEYEVENTF_KEYUP = 0x0002
+
+# 창 메시지 상수 — 카카오톡 완료 팝업을 마우스 없이 닫는 데 쓴다(v1.2.4)
+WM_CLOSE = 0x0010
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+BM_CLICK = 0x00F5
 
 # 카카오톡 메인 창 제목(방 창과 구분하기 위해 제외)
 KAKAO_MAIN_TITLES = {"카카오톡", "kakaotalk", "kakaotalk pc", "친구", "채팅"}
@@ -117,6 +137,8 @@ DEFAULT_CONFIG = {
     "ingest_token": "",
     "room_title_keyword": "",
     "room_name": "",
+    #: 이 글자가 들어간 방 창은 건너뛴다 (예: "김지훈" = 나와의 채팅). 비우면 쓰지 않는다.
+    "exclude_room_keywords": "",
     "interval_minutes": 10,
     "idle_seconds_before_capture": 5,
     "idle_max_wait_seconds": 60,
@@ -455,6 +477,12 @@ if IS_WINDOWS:
     user32.SendMessageW.restype = ctypes.c_void_p
     user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.GetDlgItem.restype = wintypes.HWND
+    # 자식 컨트롤(버튼 글자) 읽기 — '대화 내보내기' 완료 팝업 알아보기 (v1.2.4)
+    CHILDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumChildWindows.argtypes = [wintypes.HWND, CHILDENUMPROC, wintypes.LPARAM]
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
     user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     user32.OpenInputDesktop.restype = wintypes.HANDLE
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
@@ -480,7 +508,6 @@ if IS_WINDOWS:
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     DESKTOP_READOBJECTS = 0x0001
-    BM_CLICK = 0x00F5
     IDOK = 1
 
 
@@ -514,8 +541,12 @@ def process_name(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
-def enum_windows() -> list:
-    """보이는 최상위 창 목록."""
+def enum_windows(include_untitled: bool = False) -> list:
+    """보이는 최상위 창 목록.
+
+    include_untitled=True 면 제목이 없는 창(카카오톡의 제목 없는 EVA_Window_Dblclk 같은 팝업)도
+    포함한다(v1.2.4 — '대화 내보내기' 완료 팝업 찾기).
+    """
     if not IS_WINDOWS:
         return []
     found = []
@@ -525,7 +556,7 @@ def enum_windows() -> list:
             if not user32.IsWindowVisible(hwnd):
                 return True
             length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
+            if length <= 0 and not include_untitled:
                 return True
             title_buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, title_buf, length + 1)
@@ -622,6 +653,25 @@ def describe_room_mode(value) -> str:
     return " + ".join(f"'{k}'" for k in keywords)
 
 
+def describe_exclude(exclude_value) -> str:
+    """제외 목록 설명 (비어 있으면 빈 문자열)."""
+    keywords = parse_room_keywords(exclude_value)
+    return " + ".join(f"'{k}'" for k in keywords)
+
+
+def is_excluded_room(title: str, exclude_value) -> bool:
+    """방 창 제목이 제외 목록(exclude_room_keywords)에 걸리는지 (v1.2.4).
+
+    '나와의 채팅'은 제목이 내 프로필 이름이라 다른 방법으로는 알아볼 수 없어,
+    config.json 의 exclude_room_keywords 에 그 이름을 적으면 건너뛴다.
+    """
+    keywords = parse_room_keywords(exclude_value)
+    if not keywords:
+        return False
+    text = (title or "").lower()
+    return any(keyword.lower() in text for keyword in keywords)
+
+
 def room_title_of(win: WinInfo) -> str:
     """창 제목에서 안읽음 숫자·'카카오톡' 꼬리를 걷어낸 방 이름."""
     return clean_room_title(win.title) or (win.title or "").strip()
@@ -641,14 +691,19 @@ def _window_identity(win: WinInfo) -> str:
     return f"hwnd:{win.hwnd}" if win.hwnd else "title:" + (win.title or "").lower()
 
 
-def match_room_windows(windows: list, keyword_value) -> list:
+def match_room_windows(windows: list, keyword_value, exclude_value="") -> list:
     """키워드에 맞는 카카오톡 채팅방 창을 중복 없이, 키워드 순서대로 모은다.
 
     - 키워드가 비었거나 '*' 이면 열린 채팅방 전부(제목 순으로 같은 순서가 나오게 정렬)
     - 키워드가 여러 개면 적은 순서대로, 키워드마다 제목이 정확히 같은 창을 먼저
     - 한 창이 두 키워드에 걸려도 한 번만(1번방 → 2번방 → …)
+    - exclude_value 에 걸리는 제목의 창은 빼 준다(v1.2.4: '나와의 채팅' 등)
     """
-    rooms = [win for win in windows if is_chat_room_window(win)]
+    rooms = [
+        win
+        for win in windows
+        if is_chat_room_window(win) and not is_excluded_room(win.title, exclude_value)
+    ]
     if collects_all_rooms(keyword_value):
         return sorted(rooms, key=lambda win: (room_title_of(win).lower(), win.title))
 
@@ -673,9 +728,9 @@ def match_room_windows(windows: list, keyword_value) -> list:
     return picked
 
 
-def find_room_windows(keyword_value=None) -> list:
+def find_room_windows(keyword_value=None, exclude_value="") -> list:
     """지금 열려 있는 창 중에서 수집할 방들을 고른다."""
-    return match_room_windows(enum_windows(), keyword_value)
+    return match_room_windows(enum_windows(), keyword_value, exclude_value)
 
 
 def find_chat_window(keyword: str) -> Optional[WinInfo]:
@@ -833,10 +888,16 @@ def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
         # 이미 이 창이 포커스를 잡고 있으면 키 입력·창 전환을 하지 않는다.
         log.debug("이미 포커스를 잡고 있는 창입니다(0x%x) — 그대로 씁니다.", hwnd)
         return True
+    # v1.2.4: '대화 내보내기' 완료 팝업이 떠 있으면 카카오톡이 포커스를 넘기지 않는다.
+    #         먼저 그 팝업을 닫고(방 창은 건드리지 않는다) 다시 확인한다.
+    if dismiss_kakao_export_popups() and is_foreground_window(hwnd):
+        return True
     for attempt in range(1, attempts + 1):
         if _focus_once(hwnd, settle):
             return True
         log.debug("창 포커스 %d/%d회 실패 — 다시 시도", attempt, attempts)
+        # 실패했다면 팝업이 새로 떴거나 미처 못 닫은 것일 수 있다 — 한 번 더 정리한다.
+        dismiss_kakao_export_popups(attempts=1)
         time.sleep(0.4)
 
     if pywinauto_set_focus(hwnd):
@@ -1140,6 +1201,315 @@ def confirm_overwrite(Desktop, kakao_pids: set, skip_hwnd: int, timeout: float =
 
 
 # --------------------------------------------------------------------------------------
+# '대화 내보내기' 완료 팝업 자동 닫기 (v1.2.4)
+# --------------------------------------------------------------------------------------
+#: 카카오톡이 대화를 저장한 뒤 띄우는 팝업 제목 (화면에는 '대화 내보내기')
+EXPORT_POPUP_TITLES = ("대화 내보내기", "내보내기")
+#: 제목 없이 뜨거나 '알림' 으로 뜨는 같은 팝업을 알아볼 때 함께 보는 글자
+EXPORT_POPUP_BODY_KEYS = ("완료되었습니다", "내보내기", "폴더열기")
+#: 제목 없이 뜨는 알림 창의 제목 후보
+KAKAO_ALERT_TITLES = {"알림", "카카오톡 알림", "안내", "카카오톡"}
+#: 팝업에서 누르는 확인 버튼 글자 (& 없는 것으로 비교)
+CONFIRM_BUTTON_TEXTS = {"확인", "확인(o)", "확인(y)", "ok", "close", "닫기"}
+#: 이런 글이 있는 창은 닫지 않는다 — 진행 중인 내보내기를 취소하거나 저장을 망칠 수 있다.
+POPUP_CANCEL_TEXTS = {"취소", "아니오", "아니요", "no", "cancel", "cancle"}
+#: 글자 입력칸 클래스 — 이것이 있으면 채팅방 창이다(절대 닫지 않는다)
+TEXT_INPUT_CLASSES = ("edit", "richedit", "richedit20a", "richedit20w", "richedit50w")
+
+
+@dataclass
+class KakaoPopup:
+    """닫아야 할 카카오톡 팝업 하나."""
+
+    win: WinInfo
+    kind: str = "export"  # 'export' = 대화 내보내기 완료, 'alert' = 제목 없는 완료 알림
+    controls: tuple = ()  # ((클래스, 글자, hwnd), ...)
+    confirm_hwnd: int = 0
+
+    @property
+    def hwnd(self) -> int:
+        return int(self.win.hwnd or 0)
+
+    @property
+    def title(self) -> str:
+        return (self.win.title or "").strip()
+
+
+def _control_pairs(controls) -> list:
+    """(클래스, 글자, hwnd) 목록으로 정리한다(글자만 온 경우도 받아 준다)."""
+    out = []
+    for item in controls or ():
+        if isinstance(item, (tuple, list)):
+            cls = str(item[0] or "") if len(item) > 0 else ""
+            text = str(item[1] or "") if len(item) > 1 else ""
+            hwnd = int(item[2] or 0) if len(item) > 2 else 0
+        else:
+            cls, text, hwnd = "", str(item or ""), 0
+        out.append((cls, text, hwnd))
+    return out
+
+
+def _normalized(text: str) -> str:
+    """버튼 글자 비교용: 앞뒤 공백·&·끝의 단축키 괄호를 걷어낸 소문자."""
+    value = (text or "").strip().lower().replace("&", "")
+    return re.sub(r"\s*\([a-z]\)$", "", value).strip()
+
+
+def looks_like_export_popup(win: WinInfo, controls=()) -> str:
+    """이 창이 '대화 내보내기' 완료 팝업인지 판단한다.
+
+    돌려주는 값: 'export'(대화 내보내기 완료) · 'alert'(제목 없이 뜬 같은 알림) · ''(아님).
+    방 창(채팅방)·메인 창·저장 대화상자·덮어쓰기 확인·취소할 수 있는 창은 절대 고르지 않는다.
+    """
+    try:
+        if not is_kakao_window(win):
+            return ""
+        title = (win.title or "").strip()
+        if title.lower() in KAKAO_MAIN_TITLES:
+            return ""
+        pairs = _control_pairs(controls)
+        classes = " ".join(cls.lower() for cls, _text, _hwnd in pairs)
+        texts = [text.strip() for _cls, text, _hwnd in pairs if (text or "").strip()]
+        body = " ".join(texts)
+        if any(marker in classes for marker in TEXT_INPUT_CLASSES):
+            return ""  # 글자 입력칸이 있으면 채팅방 창이다
+        if "저장" in title:
+            return ""  # '대화 내용 저장' 대화상자
+        if "덮어쓰" in body or "파일 이름" in body:
+            return ""  # 덮어쓰기 확인·저장 대화상자의 자식 창
+        normalized = [_normalized(text) for text in texts]
+        if any(text in POPUP_CANCEL_TEXTS for text in normalized):
+            return ""  # 취소할 수 있는 창 = 진행 중인 내보내기·다른 확인창
+        has_confirm = any(text in CONFIRM_BUTTON_TEXTS for text in normalized)
+        finished = ("완료" in body) or ("폴더열기" in body) or ("완료" in title)
+        if title in EXPORT_POPUP_TITLES:
+            # 제목이 정확히 '대화 내보내기'/'내보내기' — 카카오톡의 완료 팝업
+            return "export"
+        if any(title.startswith(key) for key in EXPORT_POPUP_TITLES):
+            # 제목에 방 이름이 붙는 버전: 버튼·완료 글이 함께 있어야 믿는다
+            return "export" if (has_confirm or finished) else ""
+        if has_confirm and (not title or title in KAKAO_ALERT_TITLES):
+            if any(key in body for key in EXPORT_POPUP_BODY_KEYS):
+                return "export" if "내보내기" in body else "alert"
+        return ""
+    except Exception as exc:  # noqa: BLE001  (팝업 판단이 수집을 막으면 안 된다)
+        log.debug("팝업 판단 중 오류(무시): %s", exc)
+        return ""
+
+
+def find_confirm_button(controls) -> int:
+    """팝업 안의 '확인' 버튼 hwnd (없으면 0)."""
+    for _cls, text, hwnd in _control_pairs(controls):
+        if _normalized(text) in CONFIRM_BUTTON_TEXTS and hwnd:
+            return int(hwnd)
+    return 0
+
+
+def enum_child_controls(hwnd: int) -> list:
+    """창의 자식 컨트롤 [(클래스, 글자, hwnd)] — 버튼 글자를 읽어 팝업을 알아본다."""
+    if not IS_WINDOWS or not hwnd:
+        return []
+    found = []
+
+    def callback(child, lparam):  # noqa: ARG001
+        try:
+            length = user32.GetWindowTextLengthW(child)
+            text = ""
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(child, buf, length + 1)
+                text = buf.value
+            class_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(child, class_buf, 256)
+            found.append((class_buf.value, text, int(child)))
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    try:
+        user32.EnumChildWindows(hwnd, CHILDENUMPROC(callback), 0)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창(0x%x)의 자식 컨트롤을 읽지 못했습니다: %s", hwnd, exc)
+        return []
+    return found
+
+
+def find_export_popups(windows=None, controls_of=None) -> list:
+    """지금 떠 있는 '대화 내보내기' 완료 팝업 목록.
+
+    windows 를 주지 않으면 제목 없는 창까지 포함해 카카오톡 창을 훑는다.
+    """
+    if not IS_WINDOWS:
+        return []
+    controls_of = controls_of or enum_child_controls
+    try:
+        if windows is None:
+            windows = [w for w in enum_windows(include_untitled=True) if is_kakao_window(w)]
+    except Exception as exc:  # noqa: BLE001
+        log.debug("팝업을 찾으려고 창 목록을 읽지 못했습니다: %s", exc)
+        return []
+
+    popups = []
+    for win in windows or ():
+        try:
+            controls = controls_of(win.hwnd)
+            kind = looks_like_export_popup(win, controls)
+            if not kind:
+                continue
+            popups.append(
+                KakaoPopup(
+                    win=win,
+                    kind=kind,
+                    controls=tuple(_control_pairs(controls)),
+                    confirm_hwnd=find_confirm_button(controls),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("창(0x%x)이 완료 팝업인지 보지 못했습니다: %s", int(win.hwnd or 0), exc)
+            continue
+    return popups
+
+
+def is_window_alive(hwnd: int) -> bool:
+    """창이 아직 살아 있는지."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        return bool(user32.IsWindow(hwnd))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_window_gone(hwnd: int, timeout: float = 0.8) -> bool:
+    """창이 사라질 때까지 짧게 기다린다."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not is_window_alive(hwnd):
+            return True
+        time.sleep(0.05)
+    return not is_window_alive(hwnd)
+
+
+def click_confirm_button(popup: KakaoPopup) -> bool:
+    """'확인' 버튼을 마우스 움직임 없이 누른다(BM_CLICK)."""
+    hwnd = int(popup.confirm_hwnd or find_confirm_button(popup.controls) or 0)
+    if not hwnd:
+        return False
+    try:
+        user32.SendMessageW(hwnd, BM_CLICK, 0, 0)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("확인 버튼 클릭 실패: %s", exc)
+        return False
+
+
+def post_key_to_window(hwnd: int, vk: int) -> bool:
+    """그 창에만 키 입력 메시지를 넣는다 — 다른 프로그램으로 새지 않는다."""
+    if not hwnd:
+        return False
+    try:
+        user32.PostMessageW(hwnd, WM_KEYDOWN, vk, 0)
+        user32.PostMessageW(hwnd, WM_KEYUP, vk, 0)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("키 메시지 전송 실패(0x%x): %s", hwnd, exc)
+        return False
+
+
+def post_close_message(hwnd: int) -> bool:
+    """WM_CLOSE 로 그 창만 닫는다."""
+    if not hwnd:
+        return False
+    try:
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("WM_CLOSE 전송 실패(0x%x): %s", hwnd, exc)
+        return False
+
+
+def press_key_on_popup(popup: KakaoPopup, key: str = "enter") -> bool:
+    """팝업에 포커스가 확실히 왔을 때만 Enter/Esc 를 보낸다(다른 창에 키가 새지 않게)."""
+    hwnd = popup.hwnd
+    if not hwnd or not IS_WINDOWS:
+        return False
+    try:
+        user32.SetForegroundWindow(hwnd)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("팝업 포커스 실패(0x%x): %s", hwnd, exc)
+    time.sleep(0.2)
+    if not is_foreground_window(hwnd):
+        log.debug("팝업에 포커스를 주지 못해 키 입력은 건너뜁니다(0x%x).", hwnd)
+        return False
+    _Desktop, send_keys = _load_pywinauto()
+    if send_keys is None:
+        return False
+    try:
+        send_keys("{ENTER}" if str(key).lower() == "enter" else "{ESC}")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("팝업 키 입력 실패: %s", exc)
+        return False
+
+
+def close_kakao_popup(popup: KakaoPopup, timeout: float = 0.8) -> str:
+    """팝업 하나를 닫는다. 성공한 방법을 돌려주고, 끝까지 못 닫으면 ''."""
+    if not popup or not popup.hwnd:
+        return ""
+    if not is_window_alive(popup.hwnd):
+        return "이미 닫힘"
+    if click_confirm_button(popup) and wait_window_gone(popup.hwnd, timeout):
+        return "확인 버튼"
+    if post_close_message(popup.hwnd) and wait_window_gone(popup.hwnd, timeout):
+        return "WM_CLOSE"
+    if post_key_to_window(popup.hwnd, VK_RETURN) and wait_window_gone(popup.hwnd, timeout):
+        return "Enter(메시지)"
+    if press_key_on_popup(popup, "enter") and wait_window_gone(popup.hwnd, timeout):
+        return "Enter"
+    if press_key_on_popup(popup, "esc") and wait_window_gone(popup.hwnd, timeout):
+        return "Esc"
+    return ""
+
+
+def dismiss_kakao_export_popups(attempts: int = 2, finder=None, closer=None) -> int:
+    """카카오톡 '대화 내보내기' 완료 팝업을 닫는다. 닫은 개수를 돌려주며 예외를 올리지 않는다.
+
+    수집 회차 시작·방 창 포커스 직전/실패 뒤·저장 직후에 부른다. 하나도 못 닫아도
+    수집은 그대로 계속한다(팝업이 사라지면 다음 시도에서 성공한다).
+    """
+    if not IS_WINDOWS:
+        return 0
+    finder = finder or find_export_popups
+    closer = closer or close_kakao_popup
+    closed = 0
+    leftover = []
+    try:
+        for _attempt in range(max(1, int(attempts))):
+            popups = finder()
+            if not popups:
+                return closed
+            leftover = []
+            for popup in popups:
+                method = closer(popup)
+                label = popup.title or "(제목 없음)"
+                if method:
+                    closed += 1
+                    log.info("카카오톡 '%s' 완료 팝업을 닫았습니다(%s).", label, method)
+                else:
+                    leftover.append(label)
+            if not leftover:
+                return closed
+        if leftover:
+            log.warning(
+                "카카오톡 '%s' 팝업을 닫지 못했습니다 — 다음 번에 다시 닫아 봅니다(수집은 계속합니다).",
+                ", ".join(leftover),
+            )
+    except Exception as exc:  # noqa: BLE001  (팝업 정리가 수집을 막으면 안 된다)
+        log.debug("완료 팝업 정리 중 오류(무시하고 계속): %s", exc)
+    return closed
+
+
+# --------------------------------------------------------------------------------------
 # 대화 내보내기
 # --------------------------------------------------------------------------------------
 def safe_filename(name: str, limit: int = 40) -> str:
@@ -1228,6 +1598,9 @@ def export_chat(cfg: dict, win: WinInfo, room_label: str = "") -> Path:
         raise TimeoutError(f"'{target.name}' 파일이 갱신되지 않았습니다. 카카오톡 저장이 취소되었을 수 있습니다.")
 
     log.info("대화 저장 완료: %s", target)
+    # v1.2.4: 저장이 끝나면 '대화 내보내기 — 100% 완료되었습니다.' 팝업이 따라 뜬다.
+    #         이 팝업이 남아 있으면 다음 방 창의 포커스를 막으므로 여기서 확실히 닫는다("남았으면 한 번 더").
+    dismiss_kakao_export_popups(attempts=2)
     return target
 
 
@@ -1448,8 +1821,21 @@ def run_once(cfg: dict, state: dict) -> Optional[int]:
         log.info("화면이 잠겨 있어 건너뜁니다. 잠금을 풀어 주세요.")
         return None
 
+    # v1.2.4: 지난 회차에서 남은 '대화 내보내기' 완료 팝업을 회차 시작 때 먼저 정리한다.
+    dismiss_kakao_export_popups()
+
     keyword_value = cfg.get("room_title_keyword")
-    windows = find_room_windows(keyword_value)
+    exclude_value = cfg.get("exclude_room_keywords") or ""
+    windows = find_room_windows(keyword_value, exclude_value)
+    if exclude_value:
+        skipped = [w for w in match_room_windows(enum_windows(), keyword_value) if w not in windows]
+        if skipped:
+            log.info(
+                "제외 목록(%s)에 걸린 방 %d개는 건너뜁니다: %s",
+                describe_exclude(exclude_value),
+                len(skipped),
+                " / ".join(room_title_of(w) for w in skipped),
+            )
     if not windows:
         others = [f"{w.title} [{w.process}]" for w in list_kakao_windows()]
         log.warning("수집할 카카오톡 채팅방 창을 찾지 못했습니다 — 설정: %s", describe_room_mode(keyword_value))
@@ -1518,14 +1904,23 @@ def list_windows(config: Optional[Path] = None) -> None:
     cfg = load_config(config)
     if cfg:
         keyword_value = cfg.get("room_title_keyword")
-        matched = match_room_windows(kakao, keyword_value)
+        exclude_value = cfg.get("exclude_room_keywords") or ""
+        matched = match_room_windows(kakao, keyword_value, exclude_value)
         print(f"\n[수집 대상] 설정 기준 {describe_room_mode(keyword_value)} → {len(matched)}개 방")
+        if exclude_value:
+            print(f"  (제외: {describe_exclude(exclude_value)})")
         for index, win in enumerate(matched, 1):
             print(f"  {index}. {room_title_of(win)!r}")
         if not matched:
             print("  (없음) 수집할 방 창을 열어 두고 다시 확인해 보세요.")
     else:
         print("\n[수집 대상] 설정 파일이 아직 없습니다 — 위 제목을 보고 ③ 방 제목 키워드를 정하세요.")
+
+    popups = find_export_popups()
+    if popups:
+        print(f"\n[대화 내보내기 완료 팝업] {len(popups)}개 — 수집을 돌리면 자동으로 닫힙니다.")
+        for popup in popups:
+            print(f"  - 제목: {popup.title or '(제목 없음)'!r}")
 
     print("\n[전체 창 제목 (앞 40개)]")
     for win in windows[:40]:

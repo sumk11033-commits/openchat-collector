@@ -192,8 +192,8 @@ def install_fake_pywinauto(monkeypatch, fake_user32=None, fail=False):
 # --------------------------------------------------------------------------------------
 # 버전
 # --------------------------------------------------------------------------------------
-def test_version_is_1_2_2():
-    assert C.VERSION == "1.2.3"
+def test_version_is_1_2_4():
+    assert C.VERSION == "1.2.4"
 
 
 # --------------------------------------------------------------------------------------
@@ -519,7 +519,7 @@ def test_run_once_all_rooms_fail_reports_guide(win32, monkeypatch, tmp_path):
         C.WinInfo(hwnd=1000 + i, title=f"방{i} (2)", class_name="EVA_Window_Dblclk", pid=99, process="KakaoTalk.exe")
         for i in range(1, 7)
     ]
-    monkeypatch.setattr(C, "find_room_windows", lambda value=None: list(windows))
+    monkeypatch.setattr(C, "find_room_windows", lambda value=None, exclude=None: list(windows))
     monkeypatch.setattr(C, "list_kakao_windows", lambda: list(windows))
     monkeypatch.setattr(C, "wait_until_idle", lambda *a, **k: True)
     monkeypatch.setattr(C, "_load_pywinauto", lambda: (object(), lambda *a, **k: None))
