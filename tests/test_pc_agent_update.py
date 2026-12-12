@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-자동 업데이트(v1.2.0) 검증
-=========================
+자동 업데이트(v1.2.0 ~ v1.2.2) 검증
+=====================================
 GitHub API 를 가짜로 바꿔 다음을 확인한다.
 
   · 릴리스 자산 고르기 — assets[0] 은 config.example.json 이라 이름으로 골라야 한다
@@ -11,6 +11,12 @@ GitHub API 를 가짜로 바꿔 다음을 확인한다.
   · 무중단 — 네트워크 오류·403(속도 제한)·404(비공개 토큰 없음)는 예외 없이 경고만
   · 실행 형태 — exe(frozen) 일 때만, auto_update=false 면 건너뛴다, 확인 간격 지키기
   · 교체 — ping 대기 → move /y → start "" → bat 자기 삭제 순서의 배치 본문
+  · ETag/304(v1.2.2) — If-None-Match 로 묻고, 304 면 요청 한도·내려받기·해시 없이 최신.
+    304 는 DEBUG 로그로만. 교체가 실패한 뒤에는 ETag 를 새로 저장하지 않는다(304 에 막히지 않게).
+  · 대기 루프(v1.2.2) — 30분을 통째로 자지 않고 60초마다 깨서 확인, 새 버전이 보이면 즉시 종료.
+  · 콘솔 명령(v1.2.2) — u/update/r/restart + Enter 면 기다리지 않고 바로 확인·교체(최신이면 바로 수집),
+    콘솔이 없는 곳(EOF·OSError·리다이렉트)에서는 조용히 무시된다.
+  · 설정 승계(v1.2.2) — 옛 config.json 의 update_check_minutes 30 을 1분으로 올리고, 골라 둔 값은 둔다.
 
 `python tests/test_pc_agent_update.py` 로 직접 실행하거나,
 `tests/test_pc_agent_flow.py` 가 이 모듈의 run_checks() 를 불러 함께 검증한다(Windows CI 포함).
@@ -18,12 +24,14 @@ GitHub API 를 가짜로 바꿔 다음을 확인한다.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -149,7 +157,7 @@ def release_payload(exe_bytes, digest=None, size=None, name=C.UPDATE_ASSET_NAME,
 def windows_batch_probe(tmp: Path, check) -> None:
     """Windows 에서만: 만든 배치를 실제 cmd.exe 로 돌려 교체·실행·자기삭제를 확인한다.
 
-    진짜 exe(System32\cmd.exe 복사본)를 새 파일로 쓰고, start 로 띄운 그 exe 가
+    진짜 exe(System32\\cmd.exe 복사본)를 새 파일로 쓰고, start 로 띄운 그 exe 가
     `copy /y nul <marker>` 로 표시 파일을 남기게 해서 '새 파일이 실제로 실행됐는지'를 본다.
     출력은 DEVNULL 로 두고(자식이 파이프를 쥐고 멈추는 일 방지) 기다리는 시간을 반드시 제한한다.
     """
@@ -250,7 +258,7 @@ def run_checks() -> list:
     saved_last_check = C._last_update_check
 
     # ---------------------------------------------------------------- 기본 값·해시
-    check("버전 1.2.1", C.VERSION == "1.2.1", C.VERSION)
+    check("버전 1.2.2", C.VERSION == "1.2.2", C.VERSION)
     check("digest 해석 sha256:…", C.parse_digest("sha256:" + "A" * 64) == "a" * 64)
     check("digest 해석 맨 hex", C.parse_digest("b" * 64) == "b" * 64)
     check("digest 해석 sha256=…", C.parse_digest("sha256=" + "c" * 64) == "c" * 64)
@@ -481,21 +489,30 @@ def run_checks() -> list:
             check("게이트: auto_update=\"false\" 도 disabled", C.maybe_auto_update(base_config(auto_update="false"))["status"] == "disabled")
             check("게이트: 꺼져 있으면 API 를 부르지 않음", fake_http.calls == [], fake_http.calls)
 
-            # 확인 간격(기본 30분) — 같은 회차에서 두 번 부르면 두 번째는 throttled
+            # 확인 간격 — v1.2.2 기본은 1분(대기 중 60초마다 깨서 확인). 직접 정한 값은 그대로 지킨다.
             C._last_update_check = 0.0
             fake_http.calls.clear()
             first = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, now=1000.0)
             calls_after_first = len(fake_http.calls)
-            second = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, now=1000.0 + 60)
             check(
                 "게이트: 첫 확인은 실제로 함",
                 first["status"] in ("up-to-date", "available", "updated", "error", "skipped", "disabled") and calls_after_first >= 0,
                 first,
             )
-            check("게이트: 1분 뒤 두 번째는 throttled", second["status"] == "throttled", second)
-            third = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, now=1000.0 + 31 * 60)
-            check("게이트: 30분이 지나면 다시 확인", third["status"] != "throttled", third)
-            forced = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, force=True, now=1000.0 + 31 * 60 + 5)
+            check("게이트: 기본 확인 간격은 1분", C.DEFAULT_CONFIG["update_check_minutes"] == 1, C.DEFAULT_CONFIG["update_check_minutes"])
+            soon = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, now=1000.0 + 30)
+            check("게이트: 30초 뒤에는 아직 throttled", soon["status"] == "throttled", soon)
+            after_minute = C.maybe_auto_update(cfg, exe_path=exe, work_dir=tmp, now=1000.0 + 60)
+            check("게이트: 1분이 지나면 다시 확인", after_minute["status"] != "throttled", after_minute)
+            # 30분으로 적어 둔 설정(옛 config.json·사용자 지정)은 적어 둔 대로 지킨다
+            legacy = base_config(update_check_minutes=30)
+            C._last_update_check = 0.0
+            C.maybe_auto_update(legacy, exe_path=exe, work_dir=tmp, now=2000.0)
+            legacy_second = C.maybe_auto_update(legacy, exe_path=exe, work_dir=tmp, now=2000.0 + 60)
+            check("게이트: 30분 설정은 1분 뒤에도 throttled", legacy_second["status"] == "throttled", legacy_second)
+            legacy_third = C.maybe_auto_update(legacy, exe_path=exe, work_dir=tmp, now=2000.0 + 31 * 60)
+            check("게이트: 30분이 지나면 다시 확인", legacy_third["status"] != "throttled", legacy_third)
+            forced = C.maybe_auto_update(legacy, exe_path=exe, work_dir=tmp, force=True, now=2000.0 + 31 * 60 + 5)
             check("게이트: force 는 간격을 무시", forced["status"] != "throttled", forced)
 
         # check_for_update 는 exe 가 아니면 기본적으로 건너뛴다(수동 --check-update 는 예외)
@@ -506,6 +523,283 @@ def run_checks() -> list:
             "check_for_update: require_frozen=False 면 스크립트로도 확인",
             C.check_for_update(cfg, exe_path=exe, work_dir=tmp, require_frozen=False, allow_apply=False)["status"] == "available",
         )
+
+        # ------------------------------------------------------------ ETag · 304 (v1.2.2)
+        etag_dir = tmp / "etag"
+        etag_dir.mkdir(parents=True, exist_ok=True)
+        C.clear_release_cache(etag_dir)
+        cfg_e = base_config()
+        etag_value = 'W/"release-1"'
+        api_url = "https://api.github.com/repos/sumk11033-commits/openchat-collector/releases/tags/pc-latest"
+        same_exe = etag_dir / "OpenChatCollector.exe"
+        same_exe.write_bytes(NEW_BYTES)  # 지금 실행 파일이 릴리스와 같은 상황
+
+        check("ETag: 저장 파일 이름", C.release_cache_path(etag_dir).name == C.UPDATE_CACHE_NAME == "update_etag.json")
+        check("헤더: 대소문자 가리지 않고 읽기", C.response_header(FakeResponse(200, {}, headers={"etag": "abc"}), "ETag") == "abc")
+
+        # (1) 첫 확인(200) — ETag 를 저장하고 지금 exe 와 같으면 up-to-date
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": etag_value})
+        first = C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        check("ETag: 첫 확인은 If-None-Match 없이", "If-None-Match" not in fake_http.api_calls()[0]["headers"], fake_http.api_calls()[0]["headers"])
+        check("ETag: 지금 exe 가 릴리스와 같으면 up-to-date", first["status"] == "up-to-date", first)
+        saved_cache = C.load_release_cache(etag_dir)
+        check("ETag: 응답의 ETag 를 파일에 저장", saved_cache.get("etag") == etag_value, saved_cache)
+        check("ETag: 릴리스 주소·자산 정보도 함께 저장", saved_cache.get("url") == api_url and (saved_cache.get("asset") or {}).get("name") == C.UPDATE_ASSET_NAME, saved_cache)
+
+        # (2) 두 번째 확인 — 저장한 ETag 를 If-None-Match 로 보내고, 304 면 가볍게 최신
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(304, None, headers={"ETag": etag_value}, text="")
+        fake_http.download = FakeResponse(200, body=NEW_BYTES)
+        second = C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        check("ETag: 두 번째는 If-None-Match 로 묻는다", fake_http.api_calls()[0]["headers"].get("If-None-Match") == etag_value, fake_http.api_calls()[0]["headers"])
+        check("304: 최신으로 본다(up-to-date·not_modified)", second["status"] == "up-to-date" and second.get("not_modified") is True, second)
+        check("304: 내려받지 않는다", fake_http.download_calls() == [], fake_http.download_calls())
+        check("304: exe 를 다시 해시하지 않는다(가벼운 확인)", "local" not in second, list(second))
+
+        # (3) 304 는 DEBUG 로그로만 — 1분마다 돌아도 콘솔이 더러워지지 않는다
+        records = []
+
+        class Grab(logging.Handler):
+            def emit(self, record):  # noqa: D102
+                records.append(record)
+
+        grab = Grab(level=logging.DEBUG)
+        saved_level = C.log.level
+        C.log.setLevel(logging.DEBUG)
+        C.log.addHandler(grab)
+        try:
+            fake_http.api = FakeResponse(304, None, headers={"ETag": etag_value}, text="")
+            C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        finally:
+            C.log.removeHandler(grab)
+            C.log.setLevel(saved_level)
+        loud = [record.getMessage() for record in records if record.levelno >= logging.INFO]
+        check("304: INFO 로그를 남기지 않는다(콘솔 도배 금지)", loud == [], loud)
+        check("304: DEBUG 로만 남긴다", any("304" in record.getMessage() for record in records if record.levelno < logging.INFO), [record.getMessage() for record in records])
+
+        # (4) 새 릴리스(ETag 가 달라짐) — 다시 200 으로 받아 해시 비교 → 내려받아 교체
+        older_exe = etag_dir / "old" / "OpenChatCollector.exe"
+        older_exe.parent.mkdir(parents=True, exist_ok=True)
+        older_exe.write_bytes(OLD_BYTES)
+        fake_http.calls.clear()
+        started.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": 'W/"release-2"'})
+        C.start_update_batch = fake_start
+        try:
+            newer = C.check_for_update(cfg_e, exe_path=older_exe, work_dir=etag_dir, require_frozen=False)
+        finally:
+            C.start_update_batch = saved_start
+        check("새 릴리스: ETag 가 달라지면 200 으로 받아 updated", newer["status"] == "updated", newer)
+        check("새 릴리스: 해시가 다르므로 내려받음", fake_http.download_calls() != [], fake_http.download_calls())
+        check("교체 전에는 ETag 를 새로 저장하지 않음(304 에 막히지 않게)", C.load_release_cache(etag_dir).get("etag") == etag_value, C.load_release_cache(etag_dir).get("etag"))
+
+        # (5) 내려받기가 실패한 회차도 ETag 를 새로 저장하지 않는다 → 다음 확인이 지금 ETag 로 다시 묻는다
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": 'W/"release-3"'})
+        fake_http.download = FakeResponse(500, body=b"")
+        broken = C.check_for_update(cfg_e, exe_path=older_exe, work_dir=etag_dir, require_frozen=False)
+        check("내려받기 실패: error 로만(수집은 계속)", broken["status"] == "error" and broken.get("kind") == "http", broken)
+        check("내려받기 실패: ETag 를 새로 저장하지 않음", C.load_release_cache(etag_dir).get("etag") == etag_value, C.load_release_cache(etag_dir).get("etag"))
+        check("내려받기 실패 뒤: 다음 확인은 저장된 ETag 로 다시 묻는다", fake_http.api_calls()[-1]["headers"].get("If-None-Match") == etag_value, fake_http.api_calls()[-1]["headers"])
+
+        # (6) force(강제 최신 확인) 는 ETag 없이 묻는다 — --update-now · 콘솔 명령
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": etag_value})
+        fake_http.download = FakeResponse(200, body=NEW_BYTES)
+        forced_check = C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, force=True, require_frozen=False)
+        check("강제 확인: ETag 없이 묻는다", "If-None-Match" not in fake_http.api_calls()[0]["headers"], fake_http.api_calls()[0]["headers"])
+        check("강제 확인: 최신이면 up-to-date", forced_check["status"] == "up-to-date", forced_check)
+
+        # (7) 깨진 캐시·다른 릴리스 주소·캐시 없음 304 — 모두 예외 없이 처리
+        C.release_cache_path(etag_dir).write_text("{깨진 json", encoding="utf-8")
+        check("캐시: 깨진 파일은 무시", C.load_release_cache(etag_dir) == {})
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": etag_value})
+        again = C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        check("캐시: 깨졌으면 ETag 없이 확인", "If-None-Match" not in fake_http.api_calls()[0]["headers"] and again["status"] == "up-to-date", again)
+        other_url_cfg = base_config(update_check_url="https://example.com/releases/pc-latest")
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": etag_value})
+        C.check_for_update(other_url_cfg, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        check("캐시: 릴리스 주소가 다르면 저장한 ETag 를 쓰지 않음", "If-None-Match" not in fake_http.api_calls()[0]["headers"], fake_http.api_calls()[0]["headers"])
+        C.clear_release_cache(etag_dir)
+        fake_http.api = FakeResponse(304, None, headers={}, text="")
+        odd = C.check_for_update(cfg_e, exe_path=same_exe, work_dir=etag_dir, require_frozen=False)
+        check("304: 캐시가 없어도 예외 없이 up-to-date", odd["status"] == "up-to-date", odd)
+
+        # (8) fetch_release_info 자체도 304 를 결과로 돌려준다
+        fake_http.calls.clear()
+        fake_http.api = FakeResponse(304, None, headers={"ETag": 'W/"x"'}, text="")
+        info304 = C.fetch_release_info(cfg_e, etag='W/"x"')
+        check("fetch: If-None-Match 헤더로 보냄", fake_http.api_calls()[0]["headers"].get("If-None-Match") == 'W/"x"', fake_http.api_calls()[0]["headers"])
+        check("fetch: 304 면 not_modified·asset 없음", info304.get("not_modified") is True and info304.get("asset") is None, info304)
+        check("fetch: 보낸 ETag 를 그대로 보고", info304.get("etag") == 'W/"x"', info304)
+
+        # ------------------------------------------------------------ 대기 루프 (v1.2.2)
+        check("대기 확인 주기 60초", C.UPDATE_IDLE_CHECK_SECONDS == 60, C.UPDATE_IDLE_CHECK_SECONDS)
+
+        chunks = []
+        outcome = C.wait_for_next_cycle(1800, on_tick=lambda: False, sleep_func=chunks.append)
+        check("대기: 60초 조각으로 30번 잔다", chunks == [60.0] * 30, (len(chunks), chunks[:3]))
+        check("대기: 다 기다리면 timeout·확인 30회", outcome == {"reason": "timeout", "waited": 1800.0, "ticks": 30}, outcome)
+
+        chunks.clear()
+        seen = {"n": 0}
+
+        def tick_on_second():
+            seen["n"] += 1
+            return seen["n"] >= 2
+
+        outcome = C.wait_for_next_cycle(1800, on_tick=tick_on_second, sleep_func=chunks.append)
+        check("대기: 새 버전이 보이면 남은 28분을 버리고 즉시 끝", outcome["reason"] == "update" and outcome["waited"] == 120.0, outcome)
+        check("대기: 즉시 끝낼 때 60초 두 번만 잤다", chunks == [60.0, 60.0], chunks)
+
+        chunks.clear()
+
+        def boom_tick():
+            raise RuntimeError("확인 실패(가짜)")
+
+        outcome = C.wait_for_next_cycle(120, on_tick=boom_tick, sleep_func=chunks.append)
+        check("대기: 확인이 예외를 내도 대기·수집을 망치지 않는다", outcome["reason"] == "timeout" and outcome["ticks"] == 2, outcome)
+
+        chunks.clear()
+        outcome = C.wait_for_next_cycle(0, on_tick=lambda: True, sleep_func=chunks.append)
+        check("대기: 0초면 자지 않고 바로 끝", outcome["reason"] == "timeout" and chunks == [], outcome)
+
+        # ------------------------------------------------------------ 콘솔 명령 (v1.2.2)
+        check(
+            "콘솔: u·update·r·restart 만 받는다",
+            [C.parse_console_command(v) for v in ("u", "U", " update ", "r", "RESTART\r\n", "update", "x", "", None, "uu")]
+            == ["update"] * 6 + ["", "", "", ""],
+            [C.parse_console_command(v) for v in ("u", "U", " update ", "r", "RESTART\r\n", "update", "x", "", None, "uu")],
+        )
+        check("콘솔: 안내 줄에 u/restart/Enter", all(word in C.CONSOLE_UPDATE_HINT for word in ("u", "restart", "Enter")), C.CONSOLE_UPDATE_HINT)
+
+        class BlockingStdin:
+            """콘솔 흉내 — ready 가 켜지면 한 줄을 주고, 그 뒤로는 다음 입력을 기다린다."""
+
+            def __init__(self, line):
+                self.line = line
+                self.ready = threading.Event()
+                self.served = 0
+                self.wait_more = threading.Event()
+
+            def readline(self):
+                if self.served == 0:
+                    self.ready.wait(10)
+                    self.served += 1
+                    return self.line
+                self.wait_more.wait(10)
+                return ""
+
+        stdin_fake = BlockingStdin("restart\n")
+        watcher = C.ConsoleCommandWatcher(stdin_fake).start()
+        check("콘솔: 감시 스레드가 살아 있음", watcher.active is True)
+        slept_cmd = []
+
+        def sleep_then_type(chunk):
+            slept_cmd.append(chunk)
+            stdin_fake.ready.set()  # 사용자가 Enter 를 눌렀다
+            deadline = time.time() + 10
+            while time.time() < deadline and not watcher.has_command():
+                time.sleep(0.01)
+
+        outcome = C.wait_for_next_cycle(1800, on_tick=lambda: False, watcher=watcher, sleep_func=sleep_then_type)
+        check("콘솔: 명령이 들어오면 대기를 바로 끊는다", outcome["reason"] == "command", outcome)
+        check("콘솔: 대기 시간을 다 채우지 않는다", outcome["waited"] < 60, outcome)
+        check("콘솔: 조각을 마저 자지 않는다(1초 안에 깨어남)", len(slept_cmd) <= 2, slept_cmd)
+        check("콘솔: take() 로 명령을 꺼내면 큐가 빈다", watcher.take() == "update" and watcher.has_command() is False, watcher.has_command())
+        watcher.close()
+
+        # 다른 글자는 무시하고 명령만 쌓는다
+        noisy = C.ConsoleCommandWatcher(io.StringIO("안녕하세요\nhello\nr\nu\n")).start()
+        deadline = time.time() + 5
+        while time.time() < deadline and not noisy.has_command():
+            time.sleep(0.01)
+        check("콘솔: 다른 글자는 무시하고 r·u 만 받는다", noisy.has_command() is True, noisy.has_command())
+        check("콘솔: 쌓인 명령을 모두 비운다", noisy.take() == "update" and noisy.queue.empty(), noisy.queue.qsize())
+        noisy.close()
+
+        # 콘솔이 없는 곳 — EOF·OSError 모두 조용히 넘어가고 대기는 그대로 돈다
+        eof_watcher = C.ConsoleCommandWatcher(io.StringIO("")).start()
+        time.sleep(0.05)
+        chunks.clear()
+        outcome = C.wait_for_next_cycle(120, on_tick=lambda: False, watcher=eof_watcher, sleep_func=chunks.append)
+        check("콘솔 없음(EOF): 그냥 기다린다", outcome["reason"] == "timeout" and outcome["ticks"] == 2, outcome)
+        eof_watcher.close()
+
+        class BrokenStdin:
+            def readline(self):
+                raise OSError("stdin 이 없습니다")
+
+        class EofStdin:
+            def readline(self):
+                raise EOFError
+
+        for label, stream in (("OSError", BrokenStdin()), ("EOFError", EofStdin())):
+            dead = C.ConsoleCommandWatcher(stream).start()
+            time.sleep(0.05)
+            check(f"콘솔 없음({label}): 예외 없이 입력 기능만 꺼짐", dead.has_command() is False and dead.active is False, (dead.has_command(), dead.active))
+            dead.close()
+
+        # ------------------------------------------------------------ 콘솔 명령으로 바로 확인 (v1.2.2)
+        manual_dir = tmp / "manual"
+        manual_dir.mkdir(parents=True, exist_ok=True)
+        manual_exe = manual_dir / "OpenChatCollector.exe"
+        manual_exe.write_bytes(OLD_BYTES)
+        C.clear_release_cache(manual_dir)
+        C.start_update_batch = fake_start
+        try:
+            with frozen():
+                C._last_update_check = 0.0
+                started.clear()
+                fake_http.api = FakeResponse(200, release_payload(NEW_BYTES), headers={"ETag": 'W/"m1"'})
+                fake_http.download = FakeResponse(200, body=NEW_BYTES)
+                action = C.manual_update_check(cfg, work_dir=manual_dir, exe_path=manual_exe)
+                check("콘솔 명령: 새 버전이면 update(교체·재시작)", action == "update", action)
+                check("콘솔 명령: 교체 스크립트를 띄움", Path(started.get("new_file", "")).name == "OpenChatCollector.exe.new", started)
+                check("콘솔 명령: 간격을 무시하고 바로 확인", fake_http.api_calls() != [], fake_http.calls)
+
+                # 이미 최신 — 기다리지 않고 바로 한 번 수집하라고 알린다
+                C._last_update_check = 0.0
+                fake_http.api = FakeResponse(200, release_payload(OLD_BYTES), headers={"ETag": 'W/"m2"'})
+                fake_http.download = FakeResponse(200, body=OLD_BYTES)
+                action = C.manual_update_check(cfg, work_dir=manual_dir, exe_path=manual_exe)
+                check("콘솔 명령: 최신이면 collect(바로 수집)", action == "collect", action)
+
+                # 확인 실패·꺼짐 — 수집을 막지 않는다
+                C._last_update_check = 0.0
+                fake_http.api = OSError("네트워크 끊김")
+                action = C.manual_update_check(cfg, work_dir=manual_dir, exe_path=manual_exe)
+                check("콘솔 명령: 확인 실패해도 collect", action == "collect", action)
+                C._last_update_check = 0.0
+                action = C.manual_update_check(base_config(auto_update=False), work_dir=manual_dir, exe_path=manual_exe)
+                check("콘솔 명령: 자동 업데이트가 꺼져 있으면 collect", action == "collect", action)
+
+            C._last_update_check = 0.0
+            action = C.manual_update_check(cfg, work_dir=manual_dir, exe_path=manual_exe)
+            check("콘솔 명령: 스크립트(비 exe)면 collect", action == "collect", action)
+        finally:
+            C.start_update_batch = saved_start
+            fake_http.api = FakeResponse(200, release_payload(NEW_BYTES))
+
+        # ------------------------------------------------------------ 설정 승계 (v1.2.2)
+        def write_cfg(name, data):
+            path = tmp / name
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        legacy_path = write_cfg("legacy-config.json", {"worker_url": "https://x.workers.dev", "ingest_token": "tok", "update_check_minutes": 30})
+        legacy_cfg = C.load_config(legacy_path)
+        check("설정 승계: 옛 30분 설정을 1분으로 올림", legacy_cfg.get("update_check_minutes") == 1, legacy_cfg.get("update_check_minutes"))
+        check("설정 승계: config_version 을 적음", legacy_cfg.get("config_version") == C.CONFIG_VERSION, legacy_cfg.get("config_version"))
+        chosen_path = write_cfg("chosen-config.json", {"worker_url": "https://x.workers.dev", "ingest_token": "tok", "update_check_minutes": 5})
+        check("설정 승계: 직접 고른 다른 값은 그대로", C.load_config(chosen_path).get("update_check_minutes") == 5)
+        already_path = write_cfg("v2-config.json", {"worker_url": "https://x.workers.dev", "ingest_token": "tok", "update_check_minutes": 30, "config_version": 2})
+        check("설정 승계: config_version 이 있으면 건드리지 않음", C.load_config(already_path).get("update_check_minutes") == 30)
+        zero_path = write_cfg("zero-config.json", {"worker_url": "https://x.workers.dev", "ingest_token": "tok", "update_check_minutes": 0})
+        check("설정 승계: 0(매 회차)은 그대로", C.load_config(zero_path).get("update_check_minutes") == 0)
 
     C._last_update_check = saved_last_check
     return results

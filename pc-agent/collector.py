@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.1
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.2
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
 
-자동 업데이트 (v1.2.0)
---------------------
-  · 실행 파일(.exe)로 돌 때만, 시작할 때와 수집 회차를 시작할 때(기본 30분에 한 번)
+자동 업데이트 (v1.2.0 → v1.2.2)
+------------------------------
+  · 실행 파일(.exe)로 돌 때만, 시작할 때와 **수집 사이 대기 중 1분마다**(기본)
     GitHub Releases 의 'pc-latest' 릴리스에 올라온 OpenChatCollector.exe 를 확인합니다.
+    (30분을 통째로 자지 않고 60초마다 깨어 확인하므로 새 버전이 올라오면 기다리지 않고 바뀝니다.)
+  · 릴리스 응답의 ETag 를 저장해 If-None-Match 로 물어봅니다. 바뀐 것이 없으면 304 로 돌아오고,
+    이때는 GitHub 요청 한도(익명 60회/시간)를 쓰지 않아 1분마다 확인해도 한도가 남습니다.
+    (304 는 DEBUG 로그로만 남겨 콘솔을 깔끔하게 둡니다.)
   · 지금 실행 중인 exe 의 SHA-256 과 릴리스 자산의 digest(sha256:…)를 비교해 다를 때만
     새 파일을 내려받고, 크기·sha256 을 다시 검증한 뒤에만 교체합니다.
   · 교체는 update_collector.bat 이 맡습니다(ping 대기 → move /y → 새 exe 실행 → bat 자기 삭제).
   · 네트워크 오류·속도 제한(403)·인증 실패(404)는 경고만 남기고 수집을 그대로 계속합니다.
   · config.json 의 auto_update 를 false 로 두면 확인하지 않습니다.
     저장소가 비공개라면 github_token(Contents: Read-only)을 넣어야 업데이트를 읽을 수 있습니다.
+
+대기 중 콘솔 명령 (v1.2.2)
+-------------------------
+  · 콘솔에  u  또는  restart  (r · update 도 됨) 를 치고 엔터를 누르면
+    다음 수집까지 기다리지 않고 곧바로 업데이트를 확인합니다.
+  · 새 버전이 있으면 내려받아 검증한 뒤 교체·재시작하고, 이미 최신이면 그 자리에서 한 번 더 수집합니다.
+  · 입력은 데몬 스레드가 읽으므로 대기가 막히지 않고, 콘솔이 없는 곳(백그라운드·테스트)에서는 조용히 무시됩니다.
 
 여러 방 한꺼번에 (v1.1.0)
 ------------------------
@@ -35,6 +46,8 @@
   OpenChatCollector.exe --check-update   새 버전이 있는지만 확인 (내려받지 않음)
   OpenChatCollector.exe --update-now     지금 확인하고 새 버전이 있으면 바로 교체·재시작
   OpenChatCollector.exe --verbose        자세한 로그
+
+  실행 중에는 콘솔에  u  또는  restart  를 치고 엔터를 누르면 바로 업데이트를 확인합니다.
 
 준비물
 ------
@@ -60,9 +73,11 @@ import logging
 import logging.handlers
 import os
 import platform
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -71,7 +86,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -98,13 +113,21 @@ DEFAULT_CONFIG = {
     "save_dialog_timeout_seconds": 25,
     "overwrite_confirm": True,
     "state_file": "./state.json",
-    # --- 자동 업데이트 (v1.2.0) ---
+    # --- 자동 업데이트 (v1.2.0, 대기 중 1분 확인은 v1.2.2) ---
     "auto_update": True,
-    "update_check_minutes": 30,
+    #: 0 이면 매 회차 확인. v1.2.2 부터는 대기 중에도 60초마다 깨어 이 간격으로 확인한다.
+    "update_check_minutes": 1,
     "update_repo": "sumk11033-commits/openchat-collector",
     "github_token": "",
     "update_check_url": "",
+    #: 설정 파일 세대 — 옛 파일(v1.2.1 이하)의 확인 간격을 새 기본값으로 올리는 데 쓴다
+    "config_version": 2,
 }
+
+#: 이번 설정 세대(v1.2.2). 옛 config.json 에는 이 값이 없어 한 번 올려 준다.
+CONFIG_VERSION = 2
+#: v1.2.1 이하가 설정 파일에 적어 두던 확인 간격(분) — 새 기본값과 같으면 올린다
+LEGACY_UPDATE_CHECK_MINUTES = 30
 
 log = logging.getLogger("collector")
 
@@ -186,10 +209,38 @@ def load_config(path: Optional[Path] = None) -> Optional[dict]:
     except Exception as exc:  # noqa: BLE001
         log.error("config.json 을 읽지 못했습니다 (%s): %s", path, exc)
         return None
+    if not isinstance(raw, dict):
+        log.error("config.json 형식이 예상과 다릅니다: %s", path)
+        return None
     cfg = dict(DEFAULT_CONFIG)
     cfg.update({k: v for k, v in raw.items() if v is not None})
     # 손으로 고친 config.json 의 worker_url 끝에 '/' 가 남아 있어도 /ingest 가 깨지지 않게
     cfg["worker_url"] = normalize_worker_url(str(cfg.get("worker_url") or ""))
+    return apply_config_migrations(cfg, raw)
+
+
+def apply_config_migrations(cfg: dict, raw: Optional[dict] = None) -> dict:
+    """옛 config.json 을 새 기본값에 맞춰 올린다(v1.2.2).
+
+    v1.2.1 이하로 만든 config.json 에는 update_check_minutes: 30 이 적혀 있다.
+    그대로 두면 대기 중 1분마다 확인하는 새 기능이 30분에 한 번만 돌기 때문에,
+    config_version 이 없는 옛 파일이면서 값이 옛 기본값(30) 그대로일 때만 1분으로 올린다.
+    (그 밖의 값은 사용자가 고른 것으로 보고 건드리지 않는다.)
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    if not raw.get("config_version"):
+        try:
+            minutes = int(cfg.get("update_check_minutes"))
+        except (TypeError, ValueError):
+            minutes = UPDATE_CHECK_MINUTES_DEFAULT
+        if minutes == LEGACY_UPDATE_CHECK_MINUTES:
+            cfg["update_check_minutes"] = UPDATE_CHECK_MINUTES_DEFAULT
+            log.info(
+                "config.json 의 update_check_minutes 를 %d분 → %d분으로 올렸습니다(v1.2.2: 대기 중 1분마다 새 버전 확인).",
+                LEGACY_UPDATE_CHECK_MINUTES,
+                UPDATE_CHECK_MINUTES_DEFAULT,
+            )
+    cfg["config_version"] = CONFIG_VERSION
     return cfg
 
 
@@ -1561,7 +1612,9 @@ UPDATE_OLD_SUFFIX = ".old"
 #: digest 가 없는 응답에서 '시각'으로 판단할 때의 여유(초) — 저장·복사 시각 오차를 넘긴다.
 UPDATE_TIME_TOLERANCE = 90.0
 #: 자동 확인이 너무 자주 돌지 않게 하는 최소 간격(분). 0 이면 회차마다 확인.
-UPDATE_CHECK_MINUTES_DEFAULT = 30
+UPDATE_CHECK_MINUTES_DEFAULT = 1
+#: 릴리스 응답의 ETag 와 지난 릴리스 정보를 두는 파일(설정 폴더).
+UPDATE_CACHE_NAME = "update_etag.json"
 
 #: 마지막으로 확인한 시각(모노토닉 아님 — 테스트·로그용 값)
 _last_update_check = 0.0
@@ -1680,18 +1733,97 @@ def pick_exe_asset(assets, name: str = UPDATE_ASSET_NAME):
     return exes[0] if len(exes) == 1 else None
 
 
-def fetch_release_info(cfg: dict, timeout: float = 20.0) -> dict:
-    """pc-latest 릴리스의 exe 자산 정보를 읽는다. 실패는 UpdateError 로 원인을 남긴다."""
+def response_header(response, name: str, default: str = "") -> str:
+    """응답 헤더 하나를 대소문자 상관없이 읽는다(가짜 응답 dict 에도 그대로 쓸 수 있게)."""
+    headers = getattr(response, "headers", None) or {}
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001  (헤더를 dict 처럼 못 쓰는 응답)
+        value = None
+    if value is not None:
+        return str(value)
+    try:
+        for key, val in dict(headers).items():
+            if str(key).lower() == str(name).lower() and val is not None:
+                return str(val)
+    except Exception:  # noqa: BLE001
+        return default
+    return default
+
+
+def release_cache_path(work_dir=None) -> Path:
+    """ETag·지난 릴리스 정보 파일 경로(설정이 있는 폴더)."""
+    return Path(work_dir or data_dir()) / UPDATE_CACHE_NAME
+
+
+def load_release_cache(work_dir=None) -> dict:
+    """저장해 둔 ETag·릴리스 정보. 없거나 깨졌으면 빈 dict(업데이트를 막지 않는다)."""
+    try:
+        data = json.loads(release_cache_path(work_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_release_cache(work_dir=None, url: str = "", etag: str = "", tag: str = "", asset=None) -> dict:
+    """ETag 와 릴리스 정보를 저장한다(다음 확인 때 If-None-Match 로 보내 304 를 받기 위해).
+
+    쓸 수 없는 폴더·권한 문제로 실패해도 조용히 넘기고, 다음 확인은 ETag 없이 한다.
+    """
+    entry = {
+        "url": str(url or ""),
+        "etag": str(etag or ""),
+        "tag": str(tag or ""),
+        "asset": asset if isinstance(asset, dict) else {},
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    try:
+        path = release_cache_path(work_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        log.debug("ETag 를 저장하지 못했습니다(다음에 ETag 없이 확인): %s", exc)
+    return entry
+
+
+def clear_release_cache(work_dir=None) -> bool:
+    """저장한 ETag 를 지우다(강제 확인·릴리스 주소 변경 등)."""
+    try:
+        release_cache_path(work_dir).unlink(missing_ok=True)
+        return True
+    except OSError as exc:
+        log.debug("ETag 파일을 지우지 못했습니다: %s", exc)
+        return False
+
+
+def fetch_release_info(cfg: dict, timeout: float = 20.0, etag: str = "") -> dict:
+    """pc-latest 릴리스의 exe 자산 정보를 읽는다. 실패는 UpdateError 로 원인을 남긴다.
+
+    etag 를 주면 If-None-Match 로 물어본다. 릴리스가 그대로면 GitHub 이 304 로 답하고,
+    이때는 응답 본문이 없어 요청 한도(익명 60회/시간)를 쓰지 않는다 → result["not_modified"]=True.
+    """
     import requests  # 테스트·--selftest 에서 가짜 모듈로 바꾸기 쉽게 안에서 import
 
     url = update_api_url(cfg)
     token = github_token(cfg)
+    headers = github_headers(cfg)
+    if etag:
+        headers["If-None-Match"] = str(etag)
     try:
-        response = requests.get(url, headers=github_headers(cfg), timeout=timeout)
+        response = requests.get(url, headers=headers, timeout=timeout)
     except Exception as exc:  # noqa: BLE001  (연결 실패·timeout·DNS)
         raise UpdateError("network", f"업데이트 서버에 연결하지 못했습니다: {exc}") from exc
 
     status = int(getattr(response, "status_code", 0) or 0)
+    if status == 304:
+        # 바뀐 것이 없다 — 본문도, 요청 한도도 쓰지 않았다.
+        return {
+            "tag": "",
+            "updated_at": "",
+            "asset": None,
+            "not_modified": True,
+            "etag": response_header(response, "ETag") or str(etag),
+        }
     if status == 404:
         if not token:
             raise UpdateError(
@@ -1727,6 +1859,8 @@ def fetch_release_info(cfg: dict, timeout: float = 20.0) -> dict:
         "tag": str(data.get("tag_name") or UPDATE_TAG),
         "updated_at": str(data.get("updated_at") or ""),
         "asset": asset,
+        "not_modified": False,
+        "etag": response_header(response, "ETag"),
     }
 
 
@@ -1922,8 +2056,12 @@ def check_for_update(
     work_dir=None,
     exe_path=None,
     require_frozen: bool = True,
+    force: bool = False,
 ) -> dict:
     """업데이트를 한 번 확인한다. allow_apply 이면 검증 후 교체 스크립트까지 띄운다.
+
+    force=True 면 확인 간격과 ETag 를 무시하고 릴리스 응답을 그대로 받아 온다
+    (--update-now · 콘솔의 u/restart). 그때만 요청 한도를 1회 쓴다.
 
     반환: {"status": up-to-date|available|updated|skipped|error, ...}
     네트워크·권한 문제는 예외를 올리지 않고 status=error 로 알려 수집을 막지 않는다.
@@ -1932,11 +2070,34 @@ def check_for_update(
         return {"status": "skipped", "detail": "실행 파일(.exe)이 아니라 자동 업데이트를 건너뜁니다"}
 
     exe = Path(exe_path or sys.executable)
+    url = update_api_url(cfg)
+    cached = {}
+    etag = ""
+    if not force:
+        cached = load_release_cache(work_dir)
+        # 릴리스 주소가 바뀌었거나(update_check_url·update_repo) 저장한 값이 없으면 ETag 없이 묻는다
+        if str(cached.get("url") or "") == url:
+            etag = str(cached.get("etag") or "")
+        else:
+            cached = {}
+
     try:
-        info = fetch_release_info(cfg)
+        info = fetch_release_info(cfg, etag=etag)
     except UpdateError as exc:
         log.warning("자동 업데이트 확인 실패(%s): %s", exc.kind, exc)
         return {"status": "error", "kind": exc.kind, "detail": str(exc)}
+
+    if info.get("not_modified"):
+        # 304 — 릴리스가 그대로다. 내려받을 것도, exe 를 해시할 것도 없고 요청 한도도 쓰지 않았다.
+        # 1분마다 돌기 때문에 INFO 로 적으면 콘솔이 도배된다 → DEBUG 로만 남긴다.
+        log.debug("자동 업데이트: 릴리스가 그대로입니다(304, ETag 일치) — 최신으로 봅니다.")
+        return {
+            "status": "up-to-date",
+            "detail": "릴리스가 그대로입니다(304)",
+            "not_modified": True,
+            "etag": info.get("etag") or etag,
+            "asset": cached.get("asset") if isinstance(cached.get("asset"), dict) else {},
+        }
 
     asset = info["asset"]
     try:
@@ -1955,7 +2116,10 @@ def check_for_update(
         reason,
     )
     if not needs_update:
-        return {"status": "up-to-date", "detail": reason, "asset": asset, "local": local}
+        # 여기서만 ETag 를 저장한다 — '지금 exe = 이 릴리스' 를 확인한 순간에만 저장해야
+        # 내려받기·교체가 실패해도 다음 확인이 304 에 막혀 멈추는 일이 없다.
+        save_release_cache(work_dir, url=url, etag=info.get("etag") or "", tag=info.get("tag") or "", asset=asset)
+        return {"status": "up-to-date", "detail": reason, "asset": asset, "local": local, "etag": info.get("etag") or ""}
     if not allow_apply:
         return {"status": "available", "detail": reason, "asset": asset, "local": local}
 
@@ -1970,6 +2134,7 @@ def check_for_update(
         # digest 없이 시각으로만 판단했는데 실제로는 같은 파일이었던 경우
         Path(got["path"]).unlink(missing_ok=True)
         log.info("자동 업데이트: 내려받아 보니 지금 파일과 같습니다 — 그대로 둡니다.")
+        save_release_cache(work_dir, url=url, etag=info.get("etag") or "", tag=info.get("tag") or "", asset=asset)
         return {"status": "up-to-date", "detail": "내려받은 파일이 지금과 같습니다", "asset": asset}
 
     try:
@@ -2015,7 +2180,14 @@ def maybe_auto_update(cfg: dict, restart_args=None, work_dir=None, force: bool =
 
     _last_update_check = current
     try:
-        return check_for_update(cfg, allow_apply=True, restart_args=restart_args, work_dir=work_dir, exe_path=exe_path)
+        return check_for_update(
+            cfg,
+            allow_apply=True,
+            restart_args=restart_args,
+            work_dir=work_dir,
+            exe_path=exe_path,
+            force=force,
+        )
     except Exception as exc:  # noqa: BLE001  (예상 못 한 오류도 수집을 막지 않는다)
         log.warning("자동 업데이트 확인 중 예상 못 한 문제(무시하고 수집 계속): %s", exc)
         log.debug("%s", traceback.format_exc())
@@ -2057,6 +2229,170 @@ def describe_update_status(result: dict) -> str:
     }
     label = words.get(status, status)
     return f"{label} — {detail}{extra}" if detail else f"{label}{extra}"
+
+
+# --------------------------------------------------------------------------------------
+# 대기 중 콘솔 명령 · 1분 주기 확인 (v1.2.2)
+# --------------------------------------------------------------------------------------
+#: 수집 사이 대기 중에 새 버전을 확인하는 주기(초). 30분을 통째로 자지 않고 60초마다 깬다.
+UPDATE_IDLE_CHECK_SECONDS = 60.0
+#: 대기 중 콘솔에 이 말을 치고 엔터를 누르면 기다리지 않고 바로 업데이트를 확인한다.
+MANUAL_UPDATE_COMMANDS = ("restart", "update", "r", "u")
+#: 대기 안내 줄에 함께 보여 줄 한 줄
+CONSOLE_UPDATE_HINT = "(대기 중 'u' 또는 'restart' + Enter 입력 시 즉시 업데이트)"
+
+
+def parse_console_command(text) -> str:
+    """'u' · 'update' · 'r' · 'restart' (앞뒤 공백·대소문자 무시) → 'update', 그 밖에는 ''."""
+    word = str(text or "").strip().strip("'\"").lower()
+    return "update" if word in MANUAL_UPDATE_COMMANDS else ""
+
+
+class ConsoleCommandWatcher:
+    """대기 중에도 콘솔 입력을 받아 두는 백그라운드 읽기(v1.2.2).
+
+    sys.stdin.readline() 을 데몬 스레드에서 돌려 엔터가 들어오는 즉시 큐에 넣는다.
+    그래서 대기 중에 막혀 있지 않고, 몇 시간을 자고 있어도 바로 반응한다.
+
+    · 콘솔이 없는 곳(백그라운드 실행·서비스·테스트·stdin 리다이렉트)에서는 readline 이
+      EOFError/OSError/빈 줄로 끝나 스레드만 조용히 사라진다 — 대기 루프는 지금처럼 그냥 잔다.
+    · 이 스레드는 버린 줄을 조용히 무시하고, 어떤 경우에도 예외를 밖으로 내보내지 않는다.
+    """
+
+    def __init__(self, stream=None):
+        self.stream = stream
+        self.queue: "queue.Queue" = queue.Queue()
+        self.closed = threading.Event()
+        self._command_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> "ConsoleCommandWatcher":
+        if self._thread is not None:
+            return self
+        try:
+            thread = threading.Thread(target=self._read_loop, name="console-input", daemon=True)
+            thread.start()
+            self._thread = thread
+        except Exception as exc:  # noqa: BLE001  (스레드를 못 만들면 입력 기능만 끈다)
+            log.debug("콘솔 입력을 받지 못했습니다(무시하고 계속): %s", exc)
+            self._thread = None
+        return self
+
+    @property
+    def active(self) -> bool:
+        """입력을 받고 있는 중인지 — 콘솔이 없어 스레드가 끝났으면 False."""
+        return self._thread is not None and self._thread.is_alive()
+
+    def _read_loop(self) -> None:
+        stream = self.stream if self.stream is not None else sys.stdin
+        while not self.closed.is_set():
+            try:
+                line = stream.readline()
+            except (EOFError, OSError, ValueError, AttributeError):
+                return
+            if not line:  # EOF — 콘솔이 없는 곳(백그라운드·리다이렉트). 조용히 끝난다.
+                return
+            if parse_console_command(line):
+                self.queue.put("update")
+                self._command_event.set()
+
+    def has_command(self) -> bool:
+        return self._command_event.is_set()
+
+    def take(self) -> str:
+        """쌓인 명령을 모두 비우고 하나라도 있었으면 'update'."""
+        found = ""
+        while True:
+            try:
+                found = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            else:
+                found = found or "update"
+        self._command_event.clear()
+        return "update" if found else ""
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def _sleep_until_command(seconds: float, watcher=None, sleep_func=None) -> bool:
+    """seconds 만큼 자되, 콘솔 명령이 들어오면 그 자리에서 깨어 True."""
+    sleep = sleep_func or time.sleep
+    remaining = max(0.0, float(seconds))
+    if watcher is None:
+        sleep(remaining)
+        return False
+    while remaining > 0:
+        if watcher.has_command():
+            return True
+        chunk = min(1.0, remaining)
+        sleep(chunk)
+        remaining -= chunk
+    return watcher.has_command()
+
+
+def wait_for_next_cycle(
+    total_seconds: float,
+    on_tick=None,
+    watcher=None,
+    slice_seconds: float = UPDATE_IDLE_CHECK_SECONDS,
+    sleep_func=None,
+) -> dict:
+    """다음 수집까지 기다리되, 60초 조각마다 on_tick() 으로 새 버전을 확인한다(v1.2.2).
+
+    · 조각이 끝날 때마다 on_tick() 을 부른다. on_tick 이 True 를 돌려주면(새 버전이 준비됨)
+      남은 시간을 버리고 바로 끝낸다 → 교체·재시작이 30분을 기다리지 않는다.
+    · 기다리는 중 콘솔에 'u'/'restart' 를 치면 조각을 마저 자지 않고 바로 끝낸다(reason=command).
+
+    반환: {"reason": "timeout"|"update"|"command", "waited": 기다린 초, "ticks": 확인한 횟수}
+    """
+    budget = max(0.0, float(total_seconds))
+    step = max(1.0, float(slice_seconds))
+    waited = 0.0
+    ticks = 0
+    reason = "timeout"
+    while waited < budget:
+        chunk = min(step, budget - waited)
+        if _sleep_until_command(chunk, watcher=watcher, sleep_func=sleep_func):
+            reason = "command"
+            break
+        waited += chunk
+        ticks += 1
+        if on_tick is not None:
+            try:
+                stop = bool(on_tick())
+            except Exception as exc:  # noqa: BLE001  (확인 실패로 대기·수집을 망치지 않는다)
+                log.warning("대기 중 업데이트 확인 실패(무시하고 계속): %s", exc)
+                log.debug("%s", traceback.format_exc())
+                stop = False
+            if stop:
+                reason = "update"
+                break
+    return {"reason": reason, "waited": waited, "ticks": ticks}
+
+
+def manual_update_check(cfg: dict, restart_args=None, work_dir=None, exe_path=None) -> str:
+    """콘솔에서 u/restart 를 받았을 때 한 번 확인한다(v1.2.2).
+
+    확인 간격·ETag 를 무시하고(force) 지금 릴리스 상태를 그대로 받아 온다.
+    반환: "update"(교체·재시작이 준비됨 — 이 프로세스는 끝낸다) 또는 "collect"(그 자리에서 한 번 더 수집)
+    """
+    log.info("콘솔 명령을 받았습니다 — 기다리지 않고 바로 업데이트를 확인합니다.")
+    result = maybe_auto_update(cfg, restart_args=restart_args, work_dir=work_dir, force=True, exe_path=exe_path)
+    status = str(result.get("status") or "")
+    if status == "updated":
+        log.info("새 버전을 준비했습니다. 몇 초 뒤 새 버전이 새 창으로 열립니다.")
+        return "update"
+    if status == "up-to-date":
+        log.info("이미 최신 버전입니다 — 기다리지 않고 바로 한 번 수집합니다.")
+    elif status == "skipped":
+        log.info("실행 파일(.exe)이 아니라 자동 업데이트를 건너뜁니다 — 바로 한 번 수집합니다.")
+    elif status == "disabled":
+        log.info("자동 업데이트가 꺼져 있습니다(config.json auto_update=false) — 바로 한 번 수집합니다.")
+    else:
+        log.info("업데이트를 확인하지 못했습니다(%s) — 바로 한 번 수집합니다.", result.get("detail") or status)
+    return "collect"
 
 
 # --------------------------------------------------------------------------------------
@@ -2120,6 +2456,8 @@ def main(argv: Optional[list] = None) -> int:
             restart_args=launch_args,
             work_dir=data_dir(),
             require_frozen=bool(args.update_now),
+            # --update-now 는 ETag·간격 없이 지금 릴리스 상태를 그대로 받아 온다(강제 최신 확인)
+            force=True,
         )
         print(f"  결과      : {describe_update_status(result)}")
         if result.get("status") == "updated":
@@ -2151,6 +2489,8 @@ def main(argv: Optional[list] = None) -> int:
     log.info("Worker: %s", normalize_worker_url(cfg.get("worker_url") or ""))
     log.info("로그 파일: %s", data_dir() / "collector.log")
     log.info("자동 업데이트: %s", describe_update_setting(cfg) if is_frozen() else "건너뜀 (스크립트로 실행 중)")
+    if is_frozen() and as_bool(cfg.get("auto_update"), True):
+        log.info("대기 중에는 %.0f초마다 새 버전을 확인합니다 — 'u'/'restart' + Enter 로 바로 확인", UPDATE_IDLE_CHECK_SECONDS)
     log.info("=" * 60)
 
     # 지난 업데이트가 남긴 파일(.new·.exe.old·bat) 정리 — exe 폴더와 설정 폴더 둘 다
@@ -2160,13 +2500,17 @@ def main(argv: Optional[list] = None) -> int:
         except Exception as exc:  # noqa: BLE001  (정리 실패로 수집을 막지 않는다)
             log.debug("남은 파일 정리 실패(%s): %s", folder, exc)
 
+    auth_hint_shown = {"done": False}
+
     def update_gate():
         """필요하면 업데이트를 확인·적용한다. 적용했으면 True(이 프로세스는 끝낸다)."""
         result = maybe_auto_update(cfg, restart_args=restart_args, work_dir=data_dir())
         if result.get("status") == "updated":
             log.info("업데이트가 준비되어 이 창을 닫습니다. 몇 초 뒤 새 버전이 새 창으로 열립니다.")
             return True
-        if result.get("status") == "error" and result.get("kind") == "auth":
+        if result.get("status") == "error" and result.get("kind") == "auth" and not auth_hint_shown["done"]:
+            # 1분마다 확인하므로 이 안내는 한 번만 남긴다(콘솔 도배 금지)
+            auth_hint_shown["done"] = True
             log.info(
                 "자동 업데이트는 github_token 을 넣어야 확인됩니다 — "
                 "GitHub → Settings → Developer settings → Fine-grained tokens → Contents: Read-only"
@@ -2183,6 +2527,9 @@ def main(argv: Optional[list] = None) -> int:
             log.error("수집 실패:\n%s", traceback.format_exc())
             return 1
 
+    # 대기 중 콘솔 명령(u/restart)을 받아 두는 스레드 — 대기를 막지 않는다(v1.2.2)
+    watcher = ConsoleCommandWatcher().start()
+
     while True:
         if update_gate():
             return 0
@@ -2194,12 +2541,25 @@ def main(argv: Optional[list] = None) -> int:
         except Exception as exc:  # noqa: BLE001
             log.error("수집 중 문제가 생겼습니다: %s", exc)
             log.debug("%s", traceback.format_exc())
-        log.info("다음 수집: %s (약 %d분 뒤) — 창을 닫지 마세요.", next_run_text(interval), interval)
+        log.info(
+            "다음 수집: %s (약 %d분 뒤) — 창을 닫지 마세요. %s",
+            next_run_text(interval),
+            interval,
+            CONSOLE_UPDATE_HINT if watcher.active else "",
+        )
         try:
-            time.sleep(interval * 60)
+            # 30분을 통째로 자지 않고 60초마다 깨어 새 버전을 확인한다(v1.2.2)
+            outcome = wait_for_next_cycle(interval * 60, on_tick=update_gate, watcher=watcher)
         except KeyboardInterrupt:
             log.info("사용자가 멈췄습니다. 종료합니다.")
             return 0
+        if outcome["reason"] == "update":
+            return 0
+        if outcome["reason"] == "command":
+            watcher.take()
+            if manual_update_check(cfg, restart_args=restart_args, work_dir=data_dir()) == "update":
+                return 0
+            log.info("바로 수집합니다.")
 
 
 if __name__ == "__main__":

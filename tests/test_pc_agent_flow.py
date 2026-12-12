@@ -7,6 +7,7 @@ run_once 흐름 검증: Windows API·카카오톡·네트워크를 가짜로 바
 import json
 import sys
 import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -451,6 +452,108 @@ try:
     check("업데이트 확인 실패 뒤에도 수집 계속", sent == 3 and calls and calls[-1]["lines"][-1] == "업데이트 실패 뒤 새 줄", (sent, [c["lines"][-1] for c in calls]))
 except Exception as exc:  # noqa: BLE001
     check("업데이트 확인 실패 뒤에도 수집 계속", False, repr(exc))
+
+# ---- 12회차: 대기 중 1분 확인 · 콘솔 u/restart 로 바로 재시작 (v1.2.2)
+#      수집 사이 대기에 들어가면 60초마다 깨어 새 버전을 보고, 새 버전이 있으면 기다리지 않고 끝난다.
+#      콘솔에 'u'(또는 restart)를 치면 대기를 바로 끊고 확인해, 최신이면 그 자리에서 다시 수집한다.
+_up_fake = _update_mod.FakeHTTP()
+sys.modules["requests"] = _up_fake
+_saved_last_check = C._last_update_check
+
+check("버전 1.2.2", C.VERSION == "1.2.2", C.VERSION)
+_hint_line = f"다음 수집: {C.next_run_text(30)} (약 30분 뒤) — 창을 닫지 마세요. {C.CONSOLE_UPDATE_HINT}"
+check("대기 안내 줄에 u/restart 안내 포함", "'u' 또는 'restart'" in _hint_line and "Enter" in _hint_line, _hint_line)
+
+# (1) 30분 대기 중 3분째에 새 버전이 보이면 180초만에 끝난다(30분을 기다리지 않는다)
+_slept = []
+_ticks = {"n": 0}
+
+
+def _gate_found_third():
+    _ticks["n"] += 1
+    return _ticks["n"] >= 3
+
+
+_outcome = C.wait_for_next_cycle(30 * 60, on_tick=_gate_found_third, sleep_func=_slept.append)
+check("30분 대기 중 새 버전: 180초만에 즉시 종료", _outcome["reason"] == "update" and _outcome["waited"] == 180, _outcome)
+check("대기는 60초 조각으로만 잔다", _slept == [60.0, 60.0, 60.0], _slept)
+
+# (2) 304(바뀐 것 없음)면 중단 없이 대기를 이어 간다
+_slept2 = []
+_outcome = C.wait_for_next_cycle(180, on_tick=lambda: False, sleep_func=_slept2.append)
+check("304(최신)에는 중단 없이 계속 기다린다", _outcome["reason"] == "timeout" and _outcome["ticks"] == 3 and _slept2 == [60.0, 60.0, 60.0], _outcome)
+
+# (3) 콘솔 'u' → 대기를 끊고 바로 확인 → 최신이면 그 자리에서 다시 수집
+try:
+    with tempfile.TemporaryDirectory() as t12_name:
+        t12 = Path(t12_name)
+        exe12 = t12 / "OpenChatCollector.exe"
+        exe12.write_bytes(_update_mod.OLD_BYTES)
+        _up_fake.calls.clear()
+        _up_fake.api = _update_mod.FakeResponse(200, _update_mod.release_payload(_update_mod.OLD_BYTES))
+
+        class TypingStdin:
+            """readline 이 한 줄을 주고(콘솔처럼) 그 뒤에는 EOF — 콘솔 입력을 흉내 낸다."""
+
+            def __init__(self, line):
+                self.line = line
+                self.sent = 0
+
+            def readline(self):
+                if self.sent == 0:
+                    self.sent += 1
+                    return self.line
+                return ""
+
+        stdin12 = TypingStdin("u\n")
+        watcher12 = C.ConsoleCommandWatcher(stdin12).start()
+        _chunks = []
+
+        def _sleep_then_type(chunk):
+            _chunks.append(chunk)
+            deadline = time.time() + 5
+            while time.time() < deadline and not watcher12.has_command():
+                time.sleep(0.01)
+
+        with _update_mod.frozen():
+            C._last_update_check = 0.0
+            _outcome = C.wait_for_next_cycle(30 * 60, on_tick=lambda: False, watcher=watcher12, sleep_func=_sleep_then_type)
+            check("콘솔 'u': 30분을 기다리지 않고 바로 끊는다", _outcome["reason"] == "command" and _outcome["waited"] < 60, _outcome)
+            check("콘솔 'u': 명령을 꺼내면 큐가 빈다", watcher12.take() == "update" and watcher12.has_command() is False, watcher12.has_command())
+            action12 = C.manual_update_check(cfg, work_dir=t12, exe_path=exe12)
+        watcher12.close()
+
+        check("콘솔 'u': 최신이면 바로 수집으로 이어진다", action12 == "collect", action12)
+        check("콘솔 'u': 간격·ETag 무시하고 한 번 확인", [call for call in _up_fake.api_calls() if "If-None-Match" in call["headers"]] == [], _up_fake.api_calls()[:1])
+
+        # 이어서 실제 수집이 바로 돌아간다(새 줄만 전송) — 전송은 흐름 테스트의 가짜 requests 로
+        sys.modules["requests"] = fake_requests
+        cfg12 = dict(cfg)
+        cfg12.update(
+            {
+                "export_dir": str(t12 / "exports"),
+                "state_file": str(t12 / "state.json"),
+                "_export_file": str(t12 / "chat.txt"),
+                "room_name": "",
+                "max_lines_per_run": 5000,
+            }
+        )
+        state12 = C.load_state(cfg12)
+        exported["lines"] = ["2026-12-12 10:00:00, 이웃 : 첫 줄"]
+        C.run_once(cfg12, state12)
+        exported["lines"] = exported["lines"] + ["2026-12-12 10:02:00, 이웃 : 콘솔 명령 뒤 수집"]
+        calls.clear()
+        sent12 = C.run_once(cfg12, state12)
+        check(
+            "콘솔 명령 뒤 바로 수집: 새 줄만 전송",
+            sent12 == 1 and calls and calls[-1]["lines"] == ["2026-12-12 10:02:00, 이웃 : 콘솔 명령 뒤 수집"],
+            (sent12, [c["lines"] for c in calls]),
+        )
+except Exception as exc:  # noqa: BLE001
+    check("콘솔 'u' 로 바로 재시작 흐름", False, repr(exc))
+finally:
+    C._last_update_check = _saved_last_check
+    sys.modules["requests"] = fake_requests
 
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:

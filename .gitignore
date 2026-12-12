@@ -7,6 +7,8 @@ update.log
 pc-agent/update.log
 state.json
 pc-agent/state.json
+update_etag.json
+pc-agent/update_etag.json
 exports/
 pc-agent/exports/
 collector.log
