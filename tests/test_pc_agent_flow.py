@@ -5,6 +5,7 @@ run_once 흐름 검증: Windows API·카카오톡·네트워크를 가짜로 바
 '새 줄만 골라 나눠 보내고, 상태를 맞게 남기는지' 를 확인한다.
 """
 import json
+import os
 import sys
 import tempfile
 import time
@@ -460,7 +461,7 @@ _up_fake = _update_mod.FakeHTTP()
 sys.modules["requests"] = _up_fake
 _saved_last_check = C._last_update_check
 
-check("버전 1.2.2", C.VERSION == "1.2.2", C.VERSION)
+check("버전 1.2.3", C.VERSION == "1.2.3", C.VERSION)
 _hint_line = f"다음 수집: {C.next_run_text(30)} (약 30분 뒤) — 창을 닫지 마세요. {C.CONSOLE_UPDATE_HINT}"
 check("대기 안내 줄에 u/restart 안내 포함", "'u' 또는 'restart'" in _hint_line and "Enter" in _hint_line, _hint_line)
 
@@ -554,6 +555,62 @@ except Exception as exc:  # noqa: BLE001
 finally:
     C._last_update_check = _saved_last_check
     sys.modules["requests"] = fake_requests
+
+# ---- 13회차: 한글 사용자 폴더(C:\\Users\\김지훈\\Downloads\\...) 에서 자동 업데이트 교체 (v1.2.3)
+#      update_collector.bat 이 폴더 경로를 담지 않고(파일명만), chcp 65001 없이 로캘 인코딩으로 써지는지.
+try:
+    import subprocess as _sp13
+
+    with tempfile.TemporaryDirectory() as t13_name:
+        t13 = Path(t13_name)
+        home13 = t13 / "김지훈" / "Downloads"
+        home13.mkdir(parents=True, exist_ok=True)
+        exe13 = home13 / "OpenChatCollector.exe"
+        new13 = home13 / ("OpenChatCollector.exe" + C.UPDATE_NEW_SUFFIX)
+        exe13.write_bytes(_update_mod.OLD_BYTES)
+        new13.write_bytes(_update_mod.NEW_BYTES)
+
+        script13 = C.build_update_batch(exe13, new13, args=["--once"])
+        check(
+            "한글 경로: 교체 배치가 폴더 경로 대신 파일명만 쓴다",
+            'set "TARGET=OpenChatCollector.exe"' in script13 and str(home13) not in script13 and 'cd /d "%~dp0"' in script13,
+            script13.splitlines()[:7],
+        )
+
+        _saved_popen13 = _sp13.Popen
+        _saved_win13 = C.IS_WINDOWS
+        _saved_enc13 = C.batch_file_encoding
+        _popen13 = []
+
+        def _fake_popen13(argv, **kwargs):
+            _popen13.append((list(argv), dict(kwargs)))
+            return object()
+
+        _sp13.Popen = _fake_popen13
+        C.IS_WINDOWS = True
+        if os.name != "nt":  # Linux 검증 — mbcs 코덱이 없어 여기서만 직접 지정(Windows CI 는 cp949 그대로)
+            C.batch_file_encoding = lambda: "utf-8"
+        try:
+            launched13 = C.start_update_batch(exe13, new13, args=["--once"], work_dir=home13)
+            body13 = launched13.read_bytes()
+            check(
+                "한글 경로: exe 폴더에서 cmd.exe 로 교체 배치를 띄운다",
+                bool(_popen13) and _popen13[0][0][:2] == ["cmd.exe", "/c"] and _popen13[0][1].get("cwd") == str(home13),
+                _popen13[:1],
+            )
+            check(
+                "한글 경로: 배치 본문에 한글 폴더 경로가 없다",
+                b"OpenChatCollector.exe" in body13 and "김지훈".encode("utf-8") not in body13,
+                body13[:200],
+            )
+            check("한글 경로: chcp 65001 없이 로캘 인코딩으로 쓴다", b"chcp" not in body13.lower() and body13.startswith(b"@echo off"), body13[:120])
+            check("한글 경로: 배치가 같은 폴더면 move /y 로 파일명만 바꾼다", b'move /y "%NEWFILE%" "%TARGET%"' in body13)
+        finally:
+            _sp13.Popen = _saved_popen13
+            C.IS_WINDOWS = _saved_win13
+            C.batch_file_encoding = _saved_enc13
+except Exception as exc:  # noqa: BLE001
+    check("한글 사용자 폴더 자동 업데이트(v1.2.3)", False, repr(exc))
 
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:

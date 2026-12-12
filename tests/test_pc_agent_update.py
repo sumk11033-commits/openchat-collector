@@ -11,6 +11,9 @@ GitHub API 를 가짜로 바꿔 다음을 확인한다.
   · 무중단 — 네트워크 오류·403(속도 제한)·404(비공개 토큰 없음)는 예외 없이 경고만
   · 실행 형태 — exe(frozen) 일 때만, auto_update=false 면 건너뛴다, 확인 간격 지키기
   · 교체 — ping 대기 → move /y → start "" → bat 자기 삭제 순서의 배치 본문
+  · 한글 사용자 폴더(v1.2.3) — 배치가 exe 와 같은 폴더에서 돌면 TARGET·NEWFILE 에 파일명만 적어
+    `C:\\Users\\김지훈\\Downloads\\...` 경로가 배치에 들어가지 않는다. chcp 65001 없이 로캘 인코딩(cp949/mbcs)으로
+    쓰고 `cd /d "%~dp0"` 로 작업 폴더를 고정한다. 폴더가 다르면 전체 경로, 로캘에 없는 글자만 UTF-8 대체.
   · ETag/304(v1.2.2) — If-None-Match 로 묻고, 304 면 요청 한도·내려받기·해시 없이 최신.
     304 는 DEBUG 로그로만. 교체가 실패한 뒤에는 ETag 를 새로 저장하지 않는다(304 에 막히지 않게).
   · 대기 루프(v1.2.2) — 30분을 통째로 자지 않고 60초마다 깨서 확인, 새 버전이 보이면 즉시 종료.
@@ -154,43 +157,62 @@ def release_payload(exe_bytes, digest=None, size=None, name=C.UPDATE_ASSET_NAME,
     }
 
 
-def windows_batch_probe(tmp: Path, check) -> None:
+def read_update_log(path: Path) -> str:
+    """update.log 를 읽는다 — 배치가 로캘 인코딩(cp949)으로 썼을 수도, UTF-8 일 수도 있다."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    for enc in ("utf-8", "cp949", "mbcs"):
+        try:
+            text = raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if "교체 완료" in text:
+            return text
+    return raw.decode("utf-8", errors="replace")
+
+
+def windows_batch_probe(tmp: Path, check, folder_name: str = "probe", label: str = "배치 실행") -> None:
     """Windows 에서만: 만든 배치를 실제 cmd.exe 로 돌려 교체·실행·자기삭제를 확인한다.
 
     진짜 exe(System32\\cmd.exe 복사본)를 새 파일로 쓰고, start 로 띄운 그 exe 가
     `copy /y nul <marker>` 로 표시 파일을 남기게 해서 '새 파일이 실제로 실행됐는지'를 본다.
+    folder_name 을 한글로 주면 `C:\\...\\김지훈\\Downloads` 같은 경로에서도 도는지 본다(v1.2.3).
     출력은 DEVNULL 로 두고(자식이 파이프를 쥐고 멈추는 일 방지) 기다리는 시간을 반드시 제한한다.
     """
     if os.name != "nt":
         return
     import shutil
 
-    probe = tmp / "probe"
+    probe = tmp / folder_name
     try:
         probe.mkdir(parents=True, exist_ok=True)
         cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
         if not cmd_exe.is_file():
-            check("배치 실행: cmd.exe 를 찾음", False, str(cmd_exe))
+            check(f"{label}: cmd.exe 를 찾음", False, str(cmd_exe))
             return
         target = probe / "probe_target.exe"
         new_file = probe / "probe_target.exe.new"
         marker = probe / "launch_marker.txt"
-        batch = probe / "update_probe.bat"
+        batch = probe / C.UPDATE_BATCH_NAME
         target.write_bytes(b"old-not-a-real-exe")
         shutil.copyfile(cmd_exe, new_file)  # move 로 덮어쓰이면 크기로 알 수 있다
         if marker.exists():
             marker.unlink()
-        batch.write_text(
+        # 제품과 같은 방식으로 쓴다(로캘 인코딩 · 같은 폴더면 파일명만 · cd /d "%~dp0")
+        C.write_update_batch(
+            batch,
             C.build_update_batch(
                 target,
                 new_file,
                 args=["/c", "copy", "/y", "nul", str(marker)],
                 wait_seconds=0,
                 retries=10,
+                batch_dir=probe,
             ),
-            encoding="utf-8",
-            newline="",
         )
+        check(f"{label}: 배치에 한글 폴더 경로가 안 들어감", str(probe) not in batch.read_text(encoding="utf-8", errors="replace"))
         proc = subprocess.Popen(
             ["cmd.exe", "/c", str(batch)],
             cwd=str(probe),
@@ -214,19 +236,14 @@ def windows_batch_probe(tmp: Path, check) -> None:
             time.sleep(0.2)
 
         replaced = target.exists() and target.stat().st_size == cmd_exe.stat().st_size
-        log_text = ""
-        try:
-            update_log = probe / "update.log"
-            log_text = update_log.read_text(encoding="utf-8", errors="replace") if update_log.exists() else ""
-        except OSError:
-            log_text = ""
-        check("배치 실행: cmd 가 정상 종료", finished)
-        check("배치 실행: move /y 로 새 exe 로 덮어씀", replaced, target.stat().st_size if target.exists() else None)
-        check("배치 실행: start 로 새 exe 를 띄움", marker.exists(), str(marker))
-        check("배치 실행: 성공을 update.log 에 남김", "교체 완료" in log_text, log_text[:120])
-        check("배치 실행: bat 자기 삭제", not batch.exists(), str(batch))
+        log_text = read_update_log(probe / "update.log")
+        check(f"{label}: cmd 가 정상 종료", finished)
+        check(f"{label}: move /y 로 새 exe 로 덮어씀", replaced, target.stat().st_size if target.exists() else None)
+        check(f"{label}: start 로 새 exe 를 띄움", marker.exists(), str(marker))
+        check(f"{label}: 성공을 update.log 에 남김", "교체 완료" in log_text, log_text[:120])
+        check(f"{label}: bat 자기 삭제", not batch.exists(), str(batch))
     except Exception as exc:  # noqa: BLE001  (환경 문제로 CI 가 멈추지 않게)
-        check("배치 실행: cmd 로 돌려 봄", False, repr(exc))
+        check(f"{label}: cmd 로 돌려 봄", False, repr(exc))
     finally:
         # 띄운 자식이 아직 probe 폴더를 물고 있을 수 있다 — 조용히 정리
         try:
@@ -258,7 +275,26 @@ def run_checks() -> list:
     saved_last_check = C._last_update_check
 
     # ---------------------------------------------------------------- 기본 값·해시
-    check("버전 1.2.2", C.VERSION == "1.2.2", C.VERSION)
+    check("버전 1.2.3", C.VERSION == "1.2.3", C.VERSION)
+    # ---------------------------------------------------------------- 배치 인코딩 (v1.2.3)
+    if os.name == "nt" or C.IS_WINDOWS:
+        check("배치 인코딩: Windows 면 로캘 코드페이지(cp949/mbcs)", C.batch_file_encoding().lower().replace("_", "-") not in ("utf-8", "utf8"), C.batch_file_encoding())
+    else:
+        check("배치 인코딩: 스크립트 환경은 utf-8", C.batch_file_encoding() == "utf-8", C.batch_file_encoding())
+    # PYTHONUTF8·'유니코드 UTF-8' 설정처럼 로캘이 utf-8 로 보여도 cmd.exe 는 ANSI 코드페이지를 쓴다
+    _saved_win_enc = C.IS_WINDOWS
+    _saved_pref_enc = C.locale.getpreferredencoding
+    try:
+        C.IS_WINDOWS = True
+        C.locale.getpreferredencoding = lambda do_setlocale=True: "UTF-8"
+        check("배치 인코딩: 로캘이 utf-8 이어도 mbcs", C.batch_file_encoding() == "mbcs", C.batch_file_encoding())
+        C.locale.getpreferredencoding = lambda do_setlocale=True: "cp949"
+        check("배치 인코딩: 한글 Windows 는 cp949", C.batch_file_encoding() == "cp949", C.batch_file_encoding())
+        C.locale.getpreferredencoding = lambda do_setlocale=True: ""
+        check("배치 인코딩: 로캘을 못 읽으면 mbcs", C.batch_file_encoding() == "mbcs", C.batch_file_encoding())
+    finally:
+        C.IS_WINDOWS = _saved_win_enc
+        C.locale.getpreferredencoding = _saved_pref_enc
     check("digest 해석 sha256:…", C.parse_digest("sha256:" + "A" * 64) == "a" * 64)
     check("digest 해석 맨 hex", C.parse_digest("b" * 64) == "b" * 64)
     check("digest 해석 sha256=…", C.parse_digest("sha256=" + "c" * 64) == "c" * 64)
@@ -403,11 +439,19 @@ def run_checks() -> list:
         )
         check("다른 파일은 그대로", (tmp / "사용자파일.txt").read_text(encoding="utf-8") == "keep")
 
-        # ------------------------------------------------------------ 교체 배치 스크립트
+        # ------------------------------------------------------------ 교체 배치 스크립트 (v1.2.3)
         batch = C.build_update_batch(exe, dest, args=["--once", "--config", "C:\\내 설정\\config.json"])
         check("배치: CRLF", "\r\n" in batch)
-        check("배치: @echo off 로 시작·chcp", batch.startswith("@echo off\r\n") and "chcp 65001" in batch)
-        check("배치: 대상·새 파일 지정", f'set "TARGET={exe}"' in batch and f'set "NEWFILE={dest}"' in batch, batch.splitlines()[:6])
+        check("배치: @echo off 로 시작", batch.startswith("@echo off\r\n"), batch.splitlines()[:2])
+        check("배치: chcp 65001 을 쓰지 않음(로캘 인코딩)", "chcp" not in batch.lower(), [l for l in batch.splitlines() if "chcp" in l.lower()])
+        check("배치: 작업 폴더를 cd /d \"%~dp0\" 로 고정", 'cd /d "%~dp0"' in batch)
+        check(
+            "배치: 같은 폴더면 파일명만(TARGET·NEWFILE)",
+            'set "TARGET=OpenChatCollector.exe"' in batch and f'set "NEWFILE={dest.name}"' in batch,
+            batch.splitlines()[:7],
+        )
+        check("배치: 폴더 경로 자체는 배치에 넣지 않음", str(tmp) not in batch, [l for l in batch.splitlines() if str(tmp) in l])
+        check("배치: cd 는 ping·move 보다 먼저", batch.index('cd /d "%~dp0"') < batch.index("ping -n 6") < batch.index("move /y"))
         check("배치: ping 대기", "ping -n 6 127.0.0.1" in batch)
         check("배치: move /y 덮어쓰기", 'move /y "%NEWFILE%" "%TARGET%"' in batch)
         check("배치: 성공하면 새 exe 실행", 'start "" "%TARGET%"' in batch)
@@ -425,8 +469,103 @@ def run_checks() -> list:
         escaped = C.build_update_batch(exe, dest, args=["100%완료", "a&b"])
         check("배치: % 와 & 는 무력화", "%%" in escaped and "a&b" not in escaped.split("start")[-1], escaped.splitlines()[-12:])
 
+        # ------------------------------------------------------------ 한글 사용자 폴더 (v1.2.3)
+        #   C:\Users\김지훈\Downloads\... — 배치가 exe 와 같은 폴더에서 돌면 경로가 배치에 안 들어간다.
+        korean = tmp / "김지훈" / "Downloads"
+        korean.mkdir(parents=True, exist_ok=True)
+        k_exe = korean / "OpenChatCollector.exe"
+        k_new = korean / ("OpenChatCollector.exe" + C.UPDATE_NEW_SUFFIX)
+        k_exe.write_bytes(OLD_BYTES)
+        k_batch = C.build_update_batch(k_exe, k_new, args=["--once"])
+        check("한글 경로: 같은 폴더면 파일명만", 'set "TARGET=OpenChatCollector.exe"' in k_batch and 'set "NEWFILE=OpenChatCollector.exe.new"' in k_batch, k_batch.splitlines()[:7])
+        check("한글 경로: 폴더 경로가 배치에 안 들어감", str(korean) not in k_batch and "김지훈" not in k_batch.replace("새 exe", ""), [l for l in k_batch.splitlines() if str(korean) in l])
+        check("한글 경로: 경로 없이 파일명만이라 cp949·cp1252 어느 쪽으로도 쓸 수 있음", k_batch.count("김지훈") == 0)
+        check("한글 경로: 폴더가 다르면 전체 경로", str(korean) in C.build_update_batch(k_exe, k_new, batch_dir=tmp / "다른폴더"))
+        check("한글 경로: 배치가 다른 폴더에 있으면 전체 경로", str(korean) in C.build_update_batch(k_exe, k_new, batch_dir=tmp))
+        try:
+            k_batch.encode("cp949")
+            cp949_ok = True
+            cp949_why = ""
+        except UnicodeEncodeError as exc:
+            cp949_ok = False
+            cp949_why = f"{exc.reason}: {exc.object[exc.start:exc.end]!r}"
+        check("한글 경로: 배치 본문이 cp949 로도 쓸 수 있는 글자만", cp949_ok, cp949_why)
+
+        # 배치 파일 쓰기 — Windows 로캘(cp949)로, 그 코드페이지에 없는 글자만 UTF-8 + chcp 65001
+        plain = tmp / "encoding_plain.bat"
+        saved_encoding = C.batch_file_encoding
+        try:
+            C.batch_file_encoding = lambda: "cp949"
+            used = C.write_update_batch(plain, k_batch)
+            raw = plain.read_bytes()
+            check("배치 인코딩: cp949 로 씀", used == "cp949", used)
+            check("배치 인코딩: cp949 로 쓴 본문에 chcp 없음", b"chcp" not in raw.lower() and raw.decode("cp949").startswith("@echo off"))
+
+            # cp949 로 못 쓰는 글자(한글 경로가 든 본문을 ascii 로 강제) → UTF-8 + chcp 65001 대체
+            C.batch_file_encoding = lambda: "ascii"
+            fallback = tmp / "encoding_fallback.bat"
+            used_fb = C.write_update_batch(fallback, C.build_update_batch(k_exe, k_new, batch_dir=tmp))
+            fb_text = fallback.read_bytes().decode("utf-8")
+            check("배치 인코딩: 못 쓰는 글자가 있으면 UTF-8 대체", used_fb == "utf-8", used_fb)
+            check("배치 인코딩: 대체 때만 chcp 65001 을 넣음", fb_text.splitlines()[1].strip() == C.UPDATE_BATCH_CHCP_UTF8, fb_text.splitlines()[:3])
+            check("배치 인코딩: 대체 본문에 한글 경로 보존", str(korean) in fb_text)
+        finally:
+            C.batch_file_encoding = saved_encoding
+
+        # start_update_batch — 한글 폴더에 배치를 쓰고 cmd.exe 를 띄운다(여기서는 Popen 만 가짜)
+        started_popen = []
+        saved_popen = subprocess.Popen
+        saved_is_windows = C.IS_WINDOWS
+        saved_batch_encoding = C.batch_file_encoding
+
+        def fake_popen(argv, **kwargs):
+            started_popen.append({"argv": list(argv), "kwargs": dict(kwargs)})
+            return object()
+
+        C.IS_WINDOWS = True
+        subprocess.Popen = fake_popen
+        if os.name != "nt":
+            # Linux 검증 — mbcs 코덱이 없어 Windows 를 흉내 내면 대체 경로로 빠진다. 여기서만 직접 지정
+            C.batch_file_encoding = lambda: "utf-8"
+        try:
+            k_dir = korean / "run"
+            k_dir.mkdir(parents=True, exist_ok=True)
+            (k_dir / "OpenChatCollector.exe").write_bytes(OLD_BYTES)
+            (k_dir / ("OpenChatCollector.exe" + C.UPDATE_NEW_SUFFIX)).write_bytes(NEW_BYTES)
+            launched = C.start_update_batch(
+                k_dir / "OpenChatCollector.exe",
+                k_dir / ("OpenChatCollector.exe" + C.UPDATE_NEW_SUFFIX),
+                args=["--once"],
+                work_dir=k_dir,
+            )
+            written = launched.read_bytes()
+            check("시작: 한글 폴더에 update_collector.bat 을 씀", launched == k_dir / C.UPDATE_BATCH_NAME and launched.exists(), str(launched))
+            check("시작: cmd.exe /c 로 띄움", started_popen and started_popen[0]["argv"][:2] == ["cmd.exe", "/c"] and started_popen[0]["argv"][2] == str(launched), started_popen[:1])
+            check("시작: 작업 폴더는 배치가 있는 폴더", started_popen[0]["kwargs"].get("cwd") == str(k_dir), started_popen[0]["kwargs"].get("cwd"))
+            check("시작: 배치가 깨지지 않고 씀(첫 줄 @echo off)", written.startswith(b"@echo off"))
+            check("시작: 배치에 한글 폴더 경로 대신 파일명", "김지훈".encode("utf-8") not in written and b"OpenChatCollector.exe" in written, written[:200])
+            check("시작: 로캘 인코딩으로 쓸 때 chcp 를 넣지 않음", b"chcp" not in written.lower())
+
+            # 배치 폴더가 exe 폴더와 다르면(LOCALAPPDATA 대피) 전체 경로 + 그 폴더에서 실행
+            elsewhere = tmp / "데이터폴더"
+            elsewhere.mkdir(parents=True, exist_ok=True)
+            launched2 = C.start_update_batch(
+                k_dir / "OpenChatCollector.exe",
+                k_dir / ("OpenChatCollector.exe" + C.UPDATE_NEW_SUFFIX),
+                work_dir=elsewhere,
+            )
+            text2 = launched2.read_bytes()
+            decoded2 = text2.decode(C.batch_file_encoding(), errors="replace")
+            check("시작: 배치가 다른 폴더면 전체 경로", str(k_dir) in decoded2 and launched2 == elsewhere / C.UPDATE_BATCH_NAME, decoded2.splitlines()[:7])
+        finally:
+            subprocess.Popen = saved_popen
+            C.IS_WINDOWS = saved_is_windows
+            C.batch_file_encoding = saved_batch_encoding
+
         # Windows(CI)에서는 진짜 cmd.exe 로 배치를 돌려 교체·실행·자기삭제까지 확인한다
         windows_batch_probe(tmp, check)
+        # 한글 사용자 폴더(C:\Users\김지훈\Downloads\...)에서도 같은 확인 (v1.2.3)
+        windows_batch_probe(tmp, check, folder_name="김지훈", label="한글 폴더 배치 실행")
 
         # ------------------------------------------------------------ 전체 흐름(exe 인 척)
         saved_start = C.start_update_batch

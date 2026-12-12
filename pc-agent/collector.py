@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.2
+r"""
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.3
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
 
-자동 업데이트 (v1.2.0 → v1.2.2)
+한글 사용자 폴더 대응 (v1.2.3)
+------------------------------
+  · 교체 배치(update_collector.bat)가 `C:\Users\김지훈\Downloads\...` 같은 한글 경로에서
+    실패하던 문제를 고쳤습니다.
+    - 배치 안에서  cd /d "%~dp0"  로 작업 폴더를 먼저 고정하고,
+      대상 exe 와 새 파일이 같은 폴더에 있으면 그 폴더의 **파일명만** 씁니다(경로 자체를 안 씀).
+    - `chcp 65001` 을 빼고, 배치 파일을 Windows 로캘 인코딩(cp949/mbcs)으로 씁니다.
+      cmd.exe 는 배치를 콘솔 코드페이지로 읽기 때문입니다.
+    - 폴더가 서로 다르면 전체 경로를 쓰되 같은 로캘 인코딩으로 씁니다.
+    - 로캘 코드페이지에 없는 글자가 경로에 있으면(영문 Windows 등) 그때만 UTF-8 + chcp 65001 로
+      대신 씁니다.
+
+자동 업데이트 (v1.2.0 → v1.2.3)
 ------------------------------
   · 실행 파일(.exe)로 돌 때만, 시작할 때와 **수집 사이 대기 중 1분마다**(기본)
     GitHub Releases 의 'pc-latest' 릴리스에 올라온 OpenChatCollector.exe 를 확인합니다.
@@ -69,6 +81,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import locale
 import logging
 import logging.handlers
 import os
@@ -86,7 +99,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -1607,6 +1620,8 @@ DEFAULT_UPDATE_REPO = "sumk11033-commits/openchat-collector"
 UPDATE_ASSET_NAME = "OpenChatCollector.exe"
 UPDATE_API_TEMPLATE = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
 UPDATE_BATCH_NAME = "update_collector.bat"
+#: 로캘 코드페이지로 배치를 쓸 수 없을 때만 쓰는 대체 줄(UTF-8 배치)
+UPDATE_BATCH_CHCP_UTF8 = "chcp 65001 >nul"
 UPDATE_NEW_SUFFIX = ".new"
 UPDATE_OLD_SUFFIX = ".old"
 #: digest 가 없는 응답에서 '시각'으로 판단할 때의 여유(초) — 저장·복사 시각 오차를 넘긴다.
@@ -1991,19 +2006,89 @@ def _batch_arg(arg) -> str:
     return f'"{text}"' if " " in text else text
 
 
-def build_update_batch(target, new_file, args=None, wait_seconds: int = 5, retries: int = 20) -> str:
-    """교체용 배치 스크립트 본문: ping 대기 → move /y 로 덮어쓰기 → 새 exe 실행 → bat 자기 삭제."""
+def _same_folder(a, b) -> bool:
+    """두 경로가 같은 폴더인지 — 구분자·대소문자 차이는 무시한다."""
+
+    def key(value):
+        text = os.path.abspath(str(value))
+        return os.path.normcase(text.rstrip("\\/"))
+
+    try:
+        return key(a) == key(b)
+    except (OSError, ValueError):  # 아주 이상한 경로 — 글자 그대로 비교
+        return str(a) == str(b)
+
+
+def batch_file_encoding() -> str:
+    """교체 배치를 쓸 인코딩 — cmd.exe 가 읽는 Windows 로캘 코드페이지(cp949/mbcs).
+
+    v1.2.3: chcp 65001 을 쓰지 않고 배치 자체를 로캘 인코딩으로 쓴다. cmd.exe 는 배치
+    파일을 콘솔 코드페이지로 읽기 때문에, UTF-8 로 쓴 한글 경로(...\\김지훈\\...)는
+    CP949 환경에서 깨져 `move /y` 가 끝없이 실패했다.
+    """
+    if not IS_WINDOWS:
+        # Linux/macOS(검증·개발) 에서는 로캘 그대로 — 배치를 실제로 돌리지 않는다
+        return "utf-8"
+    try:
+        enc = locale.getpreferredencoding(False) or ""
+    except Exception:  # noqa: BLE001  (로캘을 읽지 못하는 환경)
+        enc = ""
+    # PYTHONUTF8·'유니코드 UTF-8' 설정에서는 로캘이 utf-8 로 보이지만 cmd.exe 는 ANSI 코드페이지를
+    # 쓴다 → 그때는 mbcs(ANSI 코드페이지, 한글 Windows 는 cp949)로 쓴다.
+    if not enc or enc.lower().replace("_", "-") in ("utf-8", "utf8", "utf-8-sig"):
+        enc = "mbcs"
+    return enc
+
+
+def write_update_batch(batch, text: str) -> str:
+    """교체 배치 본문을 로캘 인코딩으로 쓴다. 쓴 인코딩 이름을 돌려준다.
+
+    로캘 코드페이지에 없는 글자(영문 Windows 에서의 한글 경로 등)가 있으면 그때만
+    UTF-8 로 쓰고 `chcp 65001` 을 첫 줄 뒤에 넣는다(v1.2.2 까지의 방식).
+    """
+    batch = Path(batch)
+    enc = batch_file_encoding()
+    try:
+        batch.write_bytes(text.encode(enc))
+        return enc
+    except (UnicodeEncodeError, LookupError):
+        lines = text.split("\r\n")
+        at = 1 if lines and lines[0].strip().lower() == "@echo off" else 0
+        lines.insert(at, UPDATE_BATCH_CHCP_UTF8)
+        batch.write_bytes("\r\n".join(lines).encode("utf-8"))
+        log.warning(
+            "교체 배치를 %s 로 쓸 수 없는 글자가 있어 UTF-8(%s)로 대신 썼습니다.",
+            enc,
+            UPDATE_BATCH_CHCP_UTF8,
+        )
+        return "utf-8"
+
+
+def build_update_batch(target, new_file, args=None, wait_seconds: int = 5, retries: int = 20, batch_dir=None) -> str:
+    """교체용 배치 스크립트 본문: cd /d "%~dp0" → ping 대기 → move /y → 새 exe 실행 → bat 자기 삭제.
+
+    v1.2.3: 배치가 대상 exe·새 파일과 같은 폴더에서 돌면 `TARGET`·`NEWFILE` 에 **파일명만** 적는다.
+    그러면 `C:\\Users\\김지훈\\Downloads\\...` 같은 한글 경로가 배치 안에 들어가지 않아
+    cmd.exe 코드페이지와 상관없이 교체가 된다. 폴더가 다르면 전체 경로를 쓴다.
+
+    batch_dir: 배치 파일을 두는 폴더(기본: target 폴더). start_update_batch 가 넘긴다.
+    """
     target = Path(target)
     new_file = Path(new_file)
+    batch_dir = Path(batch_dir) if batch_dir is not None else target.parent
+    same_folder = _same_folder(target.parent, batch_dir) and _same_folder(new_file.parent, target.parent)
+    target_value = target.name if same_folder else str(target)
+    new_value = new_file.name if same_folder else str(new_file)
     restart_args = " ".join(_batch_arg(arg) for arg in (args or []) if str(arg).strip())
     start_line = f'start "" "%TARGET%"' + (f" {restart_args}" if restart_args else "")
     lines = [
         "@echo off",
-        "chcp 65001 >nul",
         "setlocal",
-        f"rem {APP_NAME} v{VERSION} 자동 업데이트 — 새 exe 로 바꾸고 다시 실행합니다.",
-        f'set "TARGET={target}"',
-        f'set "NEWFILE={new_file}"',
+        f"rem {APP_NAME} v{VERSION} 자동 업데이트 - 새 exe 로 바꾸고 다시 실행합니다.",
+        # 배치를 띄운 곳과 상관없이 '배치가 있는 폴더'를 작업 폴더로 고정한다(상대 파일명 전제)
+        'cd /d "%~dp0"',
+        f'set "TARGET={target_value}"',
+        f'set "NEWFILE={new_value}"',
         "set /a TRY=0",
         f"ping -n {max(2, int(wait_seconds) + 1)} 127.0.0.1 >nul",
         ":retry",
@@ -2018,7 +2103,7 @@ def build_update_batch(target, new_file, args=None, wait_seconds: int = 5, retri
         f'echo [%date% %time%] v{VERSION} → 새 실행 파일로 교체 완료 >> "%~dp0update.log"',
         "goto cleanup",
         ":failed",
-        f'echo [%date% %time%] 새 실행 파일로 바꾸지 못했습니다(TRY=%TRY%) — OpenChatCollector.exe.new 를 직접 덮어쓸 수 있습니다. >> "%~dp0update.log"',
+        f'echo [%date% %time%] 새 실행 파일로 바꾸지 못했습니다(TRY=%TRY%) - OpenChatCollector.exe.new 를 직접 덮어쓸 수 있습니다. >> "%~dp0update.log"',
         f"echo [{APP_NAME}] 새 실행 파일로 바꾸지 못했습니다. OpenChatCollector.exe.new 를 직접 덮어쓰거나 다시 실행해 주세요.",
         "ping -n 8 127.0.0.1 >nul",
         ":cleanup",
@@ -2035,7 +2120,7 @@ def start_update_batch(target, new_file, args=None, work_dir=None) -> Path:
     base = Path(work_dir or app_dir())
     base.mkdir(parents=True, exist_ok=True)
     batch = base / UPDATE_BATCH_NAME
-    batch.write_text(build_update_batch(target, new_file, args=args), encoding="utf-8", newline="")
+    encoding = write_update_batch(batch, build_update_batch(target, new_file, args=args, batch_dir=base))
     # 콘솔을 새로 띄워 이 프로세스가 끝나도 계속 움직이게 한다.
     DETACHED_PROCESS = 0x00000008
     CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -2045,7 +2130,7 @@ def start_update_batch(target, new_file, args=None, work_dir=None) -> Path:
         creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
         close_fds=True,
     )
-    log.info("교체 스크립트를 띄웠습니다: %s", batch)
+    log.info("교체 스크립트를 띄웠습니다: %s (%s 인코딩)", batch, encoding)
     return batch
 
 

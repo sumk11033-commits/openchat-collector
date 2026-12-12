@@ -8,6 +8,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - 여러 방: `room_title_keyword` 에 쉼표로 여러 키워드를 적거나 비워 두면 **열린 오픈채팅방을 순서대로 전부** 수집합니다 (v1.1.0)
 - 포커스 보강: 오래 대기한 뒤에도 **수집할 방 창(hwnd)** 을 직접 앞으로 꺼냅니다 — 이미 포커스가 있으면 키 입력 없이 넘어가고, `BringWindowToTop`+`SetForegroundWindow` → `SwitchToThisWindow` → (그래도 안 되면) Alt 키로 Windows 포커스 잠금 해제 → pywinauto 폴백 순서입니다 (v1.2.1)
 - 자동 업데이트: exe 가 시작할 때와 **수집 사이 대기 중 1분마다** 새 버전을 확인해, 올라오면 **기다리지 않고 스스로 교체·재시작**합니다. `ETag`/`304` 로 확인해 요청 한도는 쓰지 않습니다 (v1.2.2)
+- 한글 사용자 폴더: `C:\Users\김지훈\Downloads\...` 처럼 한글이 든 경로에서도 자동 업데이트 교체가 됩니다 — 교체 배치가 폴더 경로 대신 **파일명만** 쓰고, `chcp 65001` 없이 Windows 로캘 인코딩(cp949)으로 씁니다 (v1.2.3)
 - 콘솔 명령: 실행 중 콘솔에 **`u`** 또는 **`restart`** 를 치고 엔터를 누르면 대기 시간을 기다리지 않고 바로 업데이트를 확인합니다 — 새 버전이면 교체·재시작, 최신이면 그 자리에서 한 번 더 수집합니다 (v1.2.2)
 - 중복 방지: 같은 줄은 몇 번을 다시 보내도 한 번만 저장됩니다
 
@@ -96,7 +97,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - **한 회차에 너무 많을 때**: 방마다 `max_lines_per_run`(기본 5000줄)까지만 보내고, 넘는 오래된 줄은 건너뜁니다(로그에 경고). 첫 수집 뒤에는 새 줄만 가므로 평소에는 걸리지 않습니다.
 - **업그레이드**: 예전(v1.0.x) `state.json` 은 방 키워드를 키로 썼는데, 새 버전이 처음 실행될 때 그 지점을 방 제목 키로 옮겨 와서 **처음부터 다시 보내지 않습니다**.
 
-### 자동 업데이트 (v1.2.0 → v1.2.2)
+### 자동 업데이트 (v1.2.0 → v1.2.3)
 
 `OpenChatCollector.exe` 는 새 버전이 올라오면 **스스로 내려받아 바꾸고 다시 시작**합니다. 파일을 다시 받아 덮어쓸 필요가 없습니다.
 
@@ -105,6 +106,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - **바로 확인하고 싶을 때**: 실행 중인 콘솔 창에 `u` (또는 `update`·`r`·`restart`) 를 치고 **엔터**. 대기 중이어도 즉시 확인해서, 새 버전이면 교체·재시작하고 최신이면 그 자리에서 한 번 더 수집합니다. 같은 일을 `OpenChatCollector.exe --update-now` 로도 할 수 있습니다(이때는 ETag 없이 강제로 확인).
 - **어떻게 비교하나**: 지금 실행 중인 exe 의 **SHA-256** 과 GitHub `pc-latest` 릴리스의 `OpenChatCollector.exe` 자산 `digest`(`sha256:…`)를 비교합니다. **같으면 아무 것도 하지 않습니다**(불필요한 16MB 다운로드 없음).
 - **바뀌었을 때만**: `OpenChatCollector.exe.new` 로 내려받아 **크기와 sha256 을 다시 검증**한 뒤, `update_collector.bat` 을 띄워 **ping 대기 → `move /y` 로 덮어쓰기 → 새 exe 실행 → bat 자기 삭제** 순서로 교체합니다. 잠시 새 콘솔 창이 떴다가 닫히고, 새 버전 창이 다시 열립니다.
+- **한글 사용자 폴더(v1.2.3)**: `C:\Users\김지훈\Downloads\...` 처럼 폴더 이름에 한글이 있어도 교체됩니다. 배치 파일 안에서 `cd /d "%~dp0"` 로 작업 폴더를 먼저 고정하고, exe 와 새 파일이 같은 폴더에 있으면 **파일명만**(`OpenChatCollector.exe`) 씁니다 — 한글 경로 자체가 배치에 들어가지 않습니다. `chcp 65001` 대신 Windows 로캘 코드페이지(cp949/mbcs)로 배치를 써서, 한국어 Windows 의 `cmd.exe` 가 경로를 깨뜨리지 않습니다. (폴더가 서로 다르면 전체 경로, 그 코드페이지에 없는 글자가 있으면 그때만 UTF-8 + `chcp 65001`.)
 - **조용히 실패**: 네트워크 끊김·시간 초과·403(속도 제한)·404(권한) 는 **경고 로그만** 남기고 수집을 그대로 계속합니다. 교체에 실패하면 `OpenChatCollector.exe.new` 가 남고 다음 확인 때 다시 시도하며, 결과는 `update.log` 에도 적힙니다.
 - **끄고 싶을 때**: `config.json` 에 `"auto_update": false`.
 
@@ -199,7 +201,7 @@ worker/                     Cloudflare Worker + D1
   wrangler.toml             Worker 설정 (database_id 는 배포 때 자동으로 채워짐)
   package.json              wrangler 설치용
 pc-agent/                   Windows PC 수집기
-  collector.py              본체 (pywinauto + Win32 API) — v1.2.2 다중 방 + 포커스 수정 + 자동 업데이트(ETag/304·1분 확인·콘솔 명령)
+  collector.py              본체 (pywinauto + Win32 API) — v1.2.3 다중 방 + 포커스 수정 + 자동 업데이트(ETag/304·1분 확인·콘솔 명령·한글 경로 교체)
   config.example.json       설정 예시 → config.json 으로 복사해서 사용
   requirements.txt          pywinauto, requests, pyinstaller
 .github/workflows/
