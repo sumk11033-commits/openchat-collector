@@ -150,6 +150,8 @@ def windows_batch_probe(tmp: Path, check) -> None:
     """Windows 에서만: 만든 배치를 실제 cmd.exe 로 돌려 교체·실행·자기삭제를 확인한다.
 
     대상/새 파일을 .cmd 로 바꿔 넣는다(내용은 같게 동작). CI(windows-latest)에서 진짜로 돈다.
+    출력을 파이프로 받으면 start 로 띄운 자식이 파이프를 쥐고 있을 수 있어 DEVNULL 로 두고,
+    기다리는 시간을 반드시 제한해 CI 가 멈추지 않게 한다.
     """
     if os.name != "nt":
         return
@@ -165,15 +167,36 @@ def windows_batch_probe(tmp: Path, check) -> None:
         C.build_update_batch(target, new_file, wait_seconds=0, retries=10), encoding="utf-8", newline=""
     )
     try:
-        subprocess.run(["cmd.exe", "/c", str(batch)], cwd=str(tmp), capture_output=True, timeout=90, check=False)
+        proc = subprocess.Popen(
+            ["cmd.exe", "/c", str(batch)],
+            cwd=str(tmp),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except Exception as exc:  # noqa: BLE001
         check("배치 실행: cmd 로 돌아감", False, repr(exc))
         return
-    for _ in range(75):  # start 로 띄운 프로세스가 marker 를 남길 때까지 최대 15초
-        if marker.exists():
+    finished = True
+    try:
+        proc.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        finished = False
+        proc.kill()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    for _ in range(50):  # start 로 띄운 프로세스가 marker 를 남길 때까지 최대 10초
+        if marker.exists() or not finished:
             break
         time.sleep(0.2)
-    wrote = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    wrote = ""
+    try:
+        wrote = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
+    except OSError:
+        wrote = ""
+    check("배치 실행: cmd 가 정상 종료", finished)
     check("배치 실행: move /y 로 새 파일로 덮어씀", "launched" in wrote, wrote[:80])
     check("배치 실행: start 로 새 파일을 띄움", marker.exists(), str(marker))
     check("배치 실행: bat 자기 삭제", not batch.exists(), str(batch))
