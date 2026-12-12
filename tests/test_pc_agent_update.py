@@ -149,57 +149,82 @@ def release_payload(exe_bytes, digest=None, size=None, name=C.UPDATE_ASSET_NAME,
 def windows_batch_probe(tmp: Path, check) -> None:
     """Windows 에서만: 만든 배치를 실제 cmd.exe 로 돌려 교체·실행·자기삭제를 확인한다.
 
-    대상/새 파일을 .cmd 로 바꿔 넣는다(내용은 같게 동작). CI(windows-latest)에서 진짜로 돈다.
-    출력을 파이프로 받으면 start 로 띄운 자식이 파이프를 쥐고 있을 수 있어 DEVNULL 로 두고,
-    기다리는 시간을 반드시 제한해 CI 가 멈추지 않게 한다.
+    진짜 exe(System32\cmd.exe 복사본)를 새 파일로 쓰고, start 로 띄운 그 exe 가
+    `copy /y nul <marker>` 로 표시 파일을 남기게 해서 '새 파일이 실제로 실행됐는지'를 본다.
+    출력은 DEVNULL 로 두고(자식이 파이프를 쥐고 멈추는 일 방지) 기다리는 시간을 반드시 제한한다.
     """
     if os.name != "nt":
         return
-    target = tmp / "update_probe_target.cmd"
-    new_file = Path(str(target) + ".new")
-    marker = tmp / "update_probe_marker.txt"
-    batch = tmp / "update_probe.bat"
-    target.write_text("@echo old\r\n", encoding="ascii")
-    new_file.write_text(f'@echo off\r\necho launched>"{marker}"\r\n', encoding="ascii")
-    if marker.exists():
-        marker.unlink()
-    batch.write_text(
-        C.build_update_batch(target, new_file, wait_seconds=0, retries=10), encoding="utf-8", newline=""
-    )
+    import shutil
+
+    probe = tmp / "probe"
     try:
+        probe.mkdir(parents=True, exist_ok=True)
+        cmd_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+        if not cmd_exe.is_file():
+            check("배치 실행: cmd.exe 를 찾음", False, str(cmd_exe))
+            return
+        target = probe / "probe_target.exe"
+        new_file = probe / "probe_target.exe.new"
+        marker = probe / "launch_marker.txt"
+        batch = probe / "update_probe.bat"
+        target.write_bytes(b"old-not-a-real-exe")
+        shutil.copyfile(cmd_exe, new_file)  # move 로 덮어쓰이면 크기로 알 수 있다
+        if marker.exists():
+            marker.unlink()
+        batch.write_text(
+            C.build_update_batch(
+                target,
+                new_file,
+                args=["/c", "copy", "/y", "nul", str(marker)],
+                wait_seconds=0,
+                retries=10,
+            ),
+            encoding="utf-8",
+            newline="",
+        )
         proc = subprocess.Popen(
             ["cmd.exe", "/c", str(batch)],
-            cwd=str(tmp),
+            cwd=str(probe),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except Exception as exc:  # noqa: BLE001
-        check("배치 실행: cmd 로 돌아감", False, repr(exc))
-        return
-    finished = True
-    try:
-        proc.wait(timeout=40)
-    except subprocess.TimeoutExpired:
-        finished = False
-        proc.kill()
+        finished = True
         try:
-            proc.wait(timeout=10)
+            proc.wait(timeout=40)
         except subprocess.TimeoutExpired:
+            finished = False
+            proc.kill()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        for _ in range(50):  # start 로 띄운 exe 가 marker 를 남길 때까지 최대 10초
+            if marker.exists() or not finished:
+                break
+            time.sleep(0.2)
+
+        replaced = target.exists() and target.stat().st_size == cmd_exe.stat().st_size
+        log_text = ""
+        try:
+            update_log = probe / "update.log"
+            log_text = update_log.read_text(encoding="utf-8", errors="replace") if update_log.exists() else ""
+        except OSError:
+            log_text = ""
+        check("배치 실행: cmd 가 정상 종료", finished)
+        check("배치 실행: move /y 로 새 exe 로 덮어씀", replaced, target.stat().st_size if target.exists() else None)
+        check("배치 실행: start 로 새 exe 를 띄움", marker.exists(), str(marker))
+        check("배치 실행: 성공을 update.log 에 남김", "교체 완료" in log_text, log_text[:120])
+        check("배치 실행: bat 자기 삭제", not batch.exists(), str(batch))
+    except Exception as exc:  # noqa: BLE001  (환경 문제로 CI 가 멈추지 않게)
+        check("배치 실행: cmd 로 돌려 봄", False, repr(exc))
+    finally:
+        # 띄운 자식이 아직 probe 폴더를 물고 있을 수 있다 — 조용히 정리
+        try:
+            shutil.rmtree(probe, ignore_errors=True)
+        except Exception:  # noqa: BLE001
             pass
-    for _ in range(50):  # start 로 띄운 프로세스가 marker 를 남길 때까지 최대 10초
-        if marker.exists() or not finished:
-            break
-        time.sleep(0.2)
-    wrote = ""
-    try:
-        wrote = target.read_text(encoding="utf-8", errors="replace") if target.exists() else ""
-    except OSError:
-        wrote = ""
-    check("배치 실행: cmd 가 정상 종료", finished)
-    check("배치 실행: move /y 로 새 파일로 덮어씀", "launched" in wrote, wrote[:80])
-    check("배치 실행: start 로 새 파일을 띄움", marker.exists(), str(marker))
-    check("배치 실행: bat 자기 삭제", not batch.exists(), str(batch))
 
 
 def base_config(**extra):
@@ -238,7 +263,7 @@ def run_checks() -> list:
         check("is_frozen: exe 면 True", C.is_frozen() is True)
     check("is_frozen: 되돌아옴", C.is_frozen() is False)
 
-    with tempfile.TemporaryDirectory() as tmp_name:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_name:
         tmp = Path(tmp_name)
         exe = tmp / "OpenChatCollector.exe"
         exe.write_bytes(OLD_BYTES)
