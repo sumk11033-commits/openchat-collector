@@ -1994,6 +1994,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--config", default="", help="다른 설정 파일 경로")
     parser.add_argument("--verbose", action="store_true", help="자세한 로그")
     args = parser.parse_args(argv)
+    # 업데이트 교체 뒤 새 exe 를 띄울 때 넘길 인자(확인용 플래그는 빼고 원래대로 돌게)
+    launch_args = [a for a in (sys.argv[1:] if argv is None else list(argv)) if a not in ("--check-update", "--update-now")]
 
     setup_logging(args.verbose)
 
@@ -2024,7 +2026,7 @@ def main(argv: Optional[list] = None) -> int:
         result = check_for_update(
             cfg,
             allow_apply=bool(args.update_now),
-            restart_args=list(argv or []),
+            restart_args=launch_args,
             work_dir=data_dir(),
             require_frozen=bool(args.update_now),
         )
@@ -2051,7 +2053,7 @@ def main(argv: Optional[list] = None) -> int:
 
     state = load_state(cfg)
     interval = max(1, int(cfg.get("interval_minutes") or 10))
-    restart_args = list(argv or [])
+    restart_args = launch_args
 
     log.info("=" * 60)
     log.info("%s v%s 시작 — 주기 %d분, 수집 범위 %s", APP_NAME, VERSION, interval, describe_room_mode(cfg.get("room_title_keyword")))
