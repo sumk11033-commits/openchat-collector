@@ -258,6 +258,26 @@ def test_setup_prompts_mention_multiple_rooms_and_blank(monkeypatch, tmp_path):
     assert saved["room_title_keyword"] == ""
 
 
+def test_setup_never_echoes_existing_github_token(monkeypatch, tmp_path):
+    """--setup 을 다시 돌릴 때 토큰이 화면·로그에 다시 찍히지 않는다(엔터면 그대로 유지)."""
+    answers = iter(["https://x.workers.dev/", "tok", "", "", "10", "./exports", ""])
+    prompts = []
+
+    def fake_input(prompt=""):
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    monkeypatch.setattr(C, "data_dir", lambda: tmp_path)
+
+    cfg = C.interactive_setup({"github_token": "ghp_secret_value_123"})
+
+    assert cfg["github_token"] == "ghp_secret_value_123"
+    assert "ghp_secret_value_123" not in "\n".join(prompts)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["github_token"] == "ghp_secret_value_123"
+
+
 # --------------------------------------------------------------------------------------
 # 여러 방 순차 수집
 # --------------------------------------------------------------------------------------

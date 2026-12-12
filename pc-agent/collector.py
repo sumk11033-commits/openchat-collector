@@ -279,7 +279,14 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
     print(" ⑦ 은 새 버전 자동 업데이트에만 씁니다. 저장소가 비공개라 토큰이 있어야 확인됩니다.")
     print("    GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens")
     print("    → 이 저장소만 선택 → Contents: Read-only → 생성한 토큰을 붙여 넣으세요. (모르면 엔터)")
-    github_token = _ask("⑦ GitHub 토큰 (자동 업데이트용, 없으면 엔터)", str(base.get("github_token") or ""))
+    existing_token = str(base.get("github_token") or "").strip()
+    # 토큰은 화면에 다시 보여 주지 않는다(기본값으로 노출 금지). 엔터면 지금 값을 그대로 둔다.
+    token_prompt = (
+        "⑦ GitHub 토큰 (엔터 = 지금 값 그대로, 새로 바꿀 때만 입력)"
+        if existing_token
+        else "⑦ GitHub 토큰 (자동 업데이트용, 없으면 엔터)"
+    )
+    github_token = _ask(token_prompt, "").strip() or existing_token
 
     cfg = dict(base)
     cfg.update(
@@ -290,7 +297,7 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
             "room_name": room_name.strip(),
             "interval_minutes": interval,
             "export_dir": export_dir,
-            "github_token": github_token.strip(),
+            "github_token": github_token,
         }
     )
     path = save_config(cfg)
