@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.1.0
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.1.1
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
@@ -57,8 +57,15 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 IS_WINDOWS = os.name == "nt"
+
+# 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
+SW_SHOW = 5
+SW_RESTORE = 9
+GA_ROOT = 2
+VK_MENU = 0x12  # Alt 키 — 포커스 잠금(ForegroundLockTimeout)을 푸는 데 쓴다
+KEYEVENTF_KEYUP = 0x0002
 
 # 카카오톡 메인 창 제목(방 창과 구분하기 위해 제외)
 KAKAO_MAIN_TITLES = {"카카오톡", "kakaotalk", "kakaotalk pc", "친구", "채팅"}
@@ -335,6 +342,11 @@ if IS_WINDOWS:
     user32.OpenInputDesktop.restype = wintypes.HANDLE
     user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     user32.CloseDesktop.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    # keybd_event(BYTE bVk, BYTE bScan, DWORD dwFlags, ULONG_PTR dwExtraInfo)
+    user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p]
+    user32.keybd_event.restype = None
 
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -349,9 +361,6 @@ if IS_WINDOWS:
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    SW_RESTORE = 9
-    SW_SHOW = 5
-    GA_ROOT = 2
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     DESKTOP_READOBJECTS = 0x0001
     BM_CLICK = 0x00F5
@@ -562,8 +571,87 @@ def list_kakao_windows() -> list:
     return [w for w in enum_windows() if is_kakao_window(w)]
 
 
+def window_info(hwnd: int) -> Optional[WinInfo]:
+    """hwnd 하나의 제목·클래스·프로세스 (로그·안내 문구용)."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        if not user32.IsWindow(hwnd):
+            return None
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value
+        class_buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, class_buf, 256)
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return WinInfo(
+            hwnd=int(hwnd),
+            title=title,
+            class_name=class_buf.value,
+            pid=int(pid.value),
+            process=process_name(int(pid.value)),
+            minimized=bool(user32.IsIconic(hwnd)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창 정보를 읽지 못했습니다(0x%x): %s", hwnd, exc)
+        return None
+
+
+def is_foreground_window(hwnd: int) -> bool:
+    """이 창(또는 그 최상위 창)이 지금 포커스를 잡고 있는지."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        foreground = user32.GetForegroundWindow()
+        if not foreground:
+            return False
+        return user32.GetAncestor(foreground, GA_ROOT) == user32.GetAncestor(hwnd, GA_ROOT)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def tap_alt_key() -> bool:
+    """Alt 키를 눌렀다 떼 Windows 포커스 잠금(ForegroundLockTimeout)을 푼다.
+
+    백그라운드에서 오래(기본 30분 대기 뒤) 돌던 프로세스가 SetForegroundWindow 만 부르면
+    Windows 가 창 전환을 막는다. 마지막 입력이 있었다는 신호를 만들어 주면 풀린다.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        user32.keybd_event(VK_MENU, 0, 0, None)  # Alt 누름
+        time.sleep(0.02)
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, None)  # Alt 뗌
+        time.sleep(0.02)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Alt 키 입력 실패(포커스 잠금이 남을 수 있습니다): %s", exc)
+        return False
+
+
+def pywinauto_set_focus(hwnd: int) -> bool:
+    """폴백: pywinauto 로 창을 직접 잡아 포커스를 준다(focus_window 가 1회만 부른다)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        try:
+            from pywinauto import Application  # noqa: WPS433
+        except Exception:  # noqa: BLE001
+            from pywinauto.application import Application  # noqa: WPS433
+        app = Application(backend="win32").connect(handle=hwnd)
+        app.top_window().set_focus()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("pywinauto set_focus 폴백 실패: %s", exc)
+        return False
+
+
 def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
-    """창을 앞으로 꺼내 포커스를 준다. 안 되면 몇 번 다시 시도한다."""
+    """창을 앞으로 꺼내 포커스를 준다. 안 되면 몇 번 다시 시도하고, 마지막에 pywinauto 로 1회 더."""
     if not IS_WINDOWS:
         return False
     for attempt in range(1, attempts + 1):
@@ -571,12 +659,29 @@ def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
             return True
         log.debug("창 포커스 %d/%d회 실패 — 다시 시도", attempt, attempts)
         time.sleep(0.4)
+
+    if pywinauto_set_focus(hwnd):
+        time.sleep(settle)
+        if is_foreground_window(hwnd):
+            log.debug("pywinauto set_focus 로 포커스를 잡았습니다.")
+            return True
+    log.debug("창 포커스를 잡지 못했습니다(0x%x).", hwnd)
     return False
 
 
 def _focus_once(hwnd: int, settle: float = 0.6) -> bool:
-    user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+    """창을 한 번 앞으로 꺼내 본다: 복원 → Alt 키로 포커스 잠금 해제 → 스레드 붙여 SetForegroundWindow."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        # 1) 최소화면 되살리고, 아니면 보이기만 한다.
+        user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("ShowWindow 실패: %s", exc)
     time.sleep(0.25)
+
+    # 2) Alt 키를 눌렀다 떼 포커스 잠금을 풀고, 스레드를 붙여 창을 맨 앞으로.
+    tap_alt_key()
 
     foreground = user32.GetForegroundWindow()
     current_tid = kernel32.GetCurrentThreadId()
@@ -593,10 +698,51 @@ def _focus_once(hwnd: int, settle: float = 0.6) -> bool:
         for tid in attached:
             user32.AttachThreadInput(current_tid, tid, False)
     time.sleep(settle)
-    foreground = user32.GetForegroundWindow()
-    if bool(foreground) and user32.GetAncestor(foreground, GA_ROOT) == user32.GetAncestor(hwnd, GA_ROOT):
-        return True
-    return False
+    return is_foreground_window(hwnd)
+
+
+def describe_foreground_window() -> str:
+    """지금 포커스를 잡고 있는 창을 사람이 읽을 수 있게 (안내 문구용)."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        if is_session_locked():
+            return "화면이 잠겨 있습니다"
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return "포그라운드 창이 없습니다(화면 잠금·절전일 수 있습니다)"
+        info = window_info(hwnd)
+        if info is None:
+            return ""
+        if (info.process or "").lower() == "lockapp.exe":
+            return "화면이 잠겨 있습니다(LockApp)"
+        title = (info.title or "").strip()
+        label = f"'{title}'" if title else f"클래스 {info.class_name}"
+        if info.process:
+            label += f" [{info.process}]"
+        return f"지금 포커스를 잡고 있는 창: {label}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def focus_failure_message(hwnd: int = 0) -> str:
+    """포커스를 못 잡았을 때 로그·화면에 남길 안내 (잠금·절전 안내 포함)."""
+    if hwnd and IS_WINDOWS:
+        try:
+            if not user32.IsWindow(hwnd):
+                return "카카오톡 창이 닫혔거나 찾을 수 없습니다. 그 방 창을 다시 열어 주세요. 이번 회차는 건너뜁니다."
+        except Exception:  # noqa: BLE001
+            pass
+    detail = describe_foreground_window()
+    if detail:
+        reason = detail
+    else:
+        reason = "다른 창이 포커스를 잡고 있을 수 있습니다"
+    return (
+        f"카카오톡 창을 앞으로 꺼내지 못했습니다({reason}). "
+        "PC 화면 잠금이나 절전 상태가 켜져 있으면 해제해 주세요. "
+        "이번 회차는 건너뜁니다."
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -852,10 +998,7 @@ def export_chat(cfg: dict, win: WinInfo, room_label: str = "") -> Path:
 
     if not focus_window(win.hwnd):
         # 엉뚱한 창에 Ctrl+S 를 보내지 않는다(다른 프로그램을 저장할 수 있음)
-        raise RuntimeError(
-            "카카오톡 창을 앞으로 꺼내지 못했습니다(다른 창이 포커스를 잡고 있을 수 있습니다). "
-            "이번 회차는 건너뜁니다."
-        )
+        raise RuntimeError(focus_failure_message(win.hwnd))
     time.sleep(0.5)
 
     log.debug("Ctrl+S 전송 → '%s'", win.title)

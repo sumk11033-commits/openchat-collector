@@ -177,6 +177,133 @@ with tempfile.TemporaryDirectory() as tmp:
     check("전송 실패 시 예외 발생·수집 지점 안 나감", failed and "line_count" not in failed_room, failed_room)
     check("전송 실패가 상태에 기록됨", "네트워크" in str(failed_room.get("last_error")), failed_room)
 
+# ---- 9회차: 창 포커스 보강(v1.1.1) — Alt 키로 잠금 해제, pywinauto 폴백, 잠금 안내
+class FakeUser32:
+    """_focus_once 가 쓰는 함수만 흥내 내고 호출 순서를 남긴다."""
+
+    def __init__(self, minimized=False, foreground=777, block_foreground=False):
+        self.calls = []
+        self.minimized = minimized
+        self.foreground = foreground
+        self.block_foreground = block_foreground
+        self.title = "네이버 — Chrome"
+        self.class_name = "Chrome_WidgetWin_1"
+
+    def IsWindow(self, hwnd):  # noqa: N802
+        return bool(hwnd)
+
+    def IsIconic(self, hwnd):  # noqa: N802
+        return bool(self.minimized)
+
+    def ShowWindow(self, hwnd, cmd):  # noqa: N802
+        self.calls.append(("ShowWindow", cmd))
+        if cmd == C.SW_RESTORE:
+            self.minimized = False
+        return True
+
+    def GetWindowTextLengthW(self, hwnd):  # noqa: N802
+        return len(self.title)
+
+    def GetWindowTextW(self, hwnd, buf, size):  # noqa: N802
+        buf.value = self.title
+        return len(self.title)
+
+    def GetClassNameW(self, hwnd, buf, size):  # noqa: N802
+        buf.value = self.class_name
+        return len(self.class_name)
+
+    def GetWindowThreadProcessId(self, hwnd, ptr):  # noqa: N802
+        if ptr is not None:
+            ptr._obj.value = 4242
+        return 100 + int(hwnd or 0) % 50
+
+    def GetForegroundWindow(self):  # noqa: N802
+        return self.foreground
+
+    def GetAncestor(self, hwnd, flag):  # noqa: N802
+        return hwnd
+
+    def AttachThreadInput(self, a, b, attach):  # noqa: N802
+        self.calls.append(("AttachThreadInput", b, bool(attach)))
+        return True
+
+    def BringWindowToTop(self, hwnd):  # noqa: N802
+        self.calls.append(("BringWindowToTop", hwnd))
+        return True
+
+    def SetForegroundWindow(self, hwnd):  # noqa: N802
+        self.calls.append(("SetForegroundWindow", hwnd))
+        if not self.block_foreground:
+            self.foreground = hwnd
+            return True
+        return False
+
+    def keybd_event(self, vk, scan, flags, extra):  # noqa: N802
+        self.calls.append(("keybd_event", vk, flags))
+        return None
+
+
+class FakeKernel32:
+    def GetCurrentThreadId(self):  # noqa: N802
+        return 7
+
+
+def with_fake_win32(minimized=False, foreground=777, block_foreground=False):
+    """collector 모듈의 Win32·잠금 상태를 가짜로 바꾸고 되돌릴 함수를 준다."""
+    saved = {name: getattr(C, name, None) for name in ("IS_WINDOWS", "user32", "kernel32", "is_session_locked", "process_name")}
+    had = {name: hasattr(C, name) for name in saved}
+    real_sleep = C.time.sleep
+    fake = FakeUser32(minimized=minimized, foreground=foreground, block_foreground=block_foreground)
+    C.IS_WINDOWS = True
+    C.user32 = fake
+    C.kernel32 = FakeKernel32()
+    C.is_session_locked = lambda: False
+    C.process_name = lambda pid: "chrome.exe" if pid == 4242 else ""
+    C.time.sleep = lambda *a, **k: None
+
+    def restore():
+        C.time.sleep = real_sleep
+        for name, value in saved.items():
+            if had[name]:
+                setattr(C, name, value)
+            elif hasattr(C, name):
+                delattr(C, name)
+
+    return fake, restore
+
+
+fake_u, restore = with_fake_win32(minimized=True)
+try:
+    focused = C._focus_once(1234, settle=0)
+    order = [call[0] for call in fake_u.calls]
+    alt = [i for i, name in enumerate(order) if name == "keybd_event"]
+    check("포커스: 성공 판정", focused is True, fake_u.calls)
+    check("포커스: Alt 키 누름·뗌", [fake_u.calls[i][1:] for i in alt] == [(C.VK_MENU, 0), (C.VK_MENU, C.KEYEVENTF_KEYUP)], fake_u.calls)
+    check("포커스: Alt 키가 SetForegroundWindow 보다 먼저", alt and max(alt) < order.index("SetForegroundWindow"), fake_u.calls)
+    check("포커스: 최소화면 SW_RESTORE", ("ShowWindow", C.SW_RESTORE) in fake_u.calls, fake_u.calls)
+    check("포커스: 붙인 스레드는 모두 떼어 냄", [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and c[2]] == [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and not c[2]] and any(c[0] == "AttachThreadInput" for c in fake_u.calls), fake_u.calls)
+    message = C.focus_failure_message(1234)
+    check("포커스 안내: 잠금·절전 안내 포함", "PC 화면 잠금이나 절전 상태가 켜져 있으면 해제해 주세요" in message, message)
+    check("포커스 안내: 포커스 잡은 창 이름", "네이버 — Chrome" in message, message)
+finally:
+    restore()
+
+fake_u, restore = with_fake_win32(block_foreground=True)
+fallback = {"n": 0}
+original_pywinauto = C.pywinauto_set_focus
+try:
+    def fake_set_focus(hwnd):
+        fallback["n"] += 1
+        fake_u.foreground = hwnd
+        return True
+
+    C.pywinauto_set_focus = fake_set_focus
+    check("포커스: 3회 실패 뒤 pywinauto 폴백으로 성공", C.focus_window(1234) is True, fake_u.calls)
+    check("포커스: pywinauto 폴백은 1회만", fallback["n"] == 1, fallback)
+finally:
+    C.pywinauto_set_focus = original_pywinauto
+    restore()
+
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:
     print(("[PASS] " if good else "[FAIL] ") + name)
