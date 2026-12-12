@@ -57,15 +57,22 @@ sys.modules["requests"] = fake_requests
 C.IS_WINDOWS = True
 C.is_session_locked = lambda: False
 C.wait_until_idle = lambda *a, **k: True
-C.enum_windows = lambda: []
-C.list_kakao_windows = lambda: []
-C.find_chat_window = lambda keyword: C.WinInfo(hwnd=1234, title="서충주 신도시 대화방 (2)", class_name="EVA_Window_Dblclk", pid=99, process="KakaoTalk.exe", minimized=False)
+FAKE_WINDOW = C.WinInfo(
+    hwnd=1234,
+    title="서충주 신도시 대화방 (2)",
+    class_name="EVA_Window_Dblclk",
+    pid=99,
+    process="KakaoTalk.exe",
+    minimized=False,
+)
+C.enum_windows = lambda: [FAKE_WINDOW]
+C.list_kakao_windows = lambda: [FAKE_WINDOW]
 
 chat_lines = [f"2026-12-09 10:00:{i:02d}, 이웃 : 메시지 {i}" for i in range(0, 60, 1)]
 exported = {"lines": chat_lines, "exports": 0}
 
 
-def fake_export(cfg, win):
+def fake_export(cfg, win, room_label=""):
     exported["exports"] += 1
     path = Path(cfg["_export_file"])
     path.write_text("\n".join(exported["lines"]) + "\n", encoding="utf-8")
@@ -101,7 +108,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("방 이름은 창 제목에서 정리됨", calls[0]["room"] == "서충주 신도시 대화방", calls[0]["room"])
 
     saved = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
-    room = saved["rooms"]["서충주"]
+    room = saved["rooms"]["서충주 신도시 대화방"]
+    check("상태 키는 방 제목", list(saved["rooms"]) == ["서충주 신도시 대화방"], list(saved["rooms"]))
     check("상태 line_count 60", room["line_count"] == 60, room)
     check("상태 total_sent 60", room["total_sent"] == 60, room)
     check("상태 last_hash 기록", len(room["last_hash"]) == 64, room.get("last_hash"))
@@ -143,11 +151,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # 7회차: 창을 못 찾음 → 건너뜀
     calls.clear()
-    original_find = C.find_chat_window
-    C.find_chat_window = lambda keyword: None
+    original_enum = C.enum_windows
+    C.enum_windows = lambda: []
     sent = C.run_once(cfg, state)
     check("방 창 없으면 건너뜀", sent is None and calls == [], sent)
-    C.find_chat_window = original_find
+    C.enum_windows = original_enum
 
     # 8회차: 전송 실패 → 상태가 앞으로 나가지 않음
     state2 = C.load_state(cfg)
@@ -159,14 +167,15 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError("네트워크 끊김")
 
     fake_requests.post = broken_post
-    before = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
     try:
         C.run_once(cfg, state2)
         failed = False
     except RuntimeError:
         failed = True
     after = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
-    check("전송 실패 시 예외 발생·상태 유지", failed and before["rooms"].get("서충주", {}).get("line_count") == after["rooms"].get("서충주", {}).get("line_count"), after["rooms"].get("서충주"))
+    failed_room = after["rooms"].get("서충주 신도시 대화방", {})
+    check("전송 실패 시 예외 발생·수집 지점 안 나감", failed and "line_count" not in failed_room, failed_room)
+    check("전송 실패가 상태에 기록됨", "네트워크" in str(failed_room.get("last_error")), failed_room)
 
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:

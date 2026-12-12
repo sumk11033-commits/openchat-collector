@@ -1,8 +1,10 @@
 {
   "_안내": "이 파일을 config.json 으로 복사한 뒤 값을 채우세요. 빈 칸만 채우면 됩니다.",
+  "_안내_방키워드": "room_title_keyword: 쉼표로 여러 방 가능(\"피클, 뮤즈, AI로 돈\"). 비우거나 \"*\" 이면 지금 열려 있는 채팅방 전부를 수집합니다.",
+  "_안내_방이름": "room_name: 비우면 각 방 제목 그대로 저장합니다(여러 방은 비워두기 권장).",
   "worker_url": "https://openchat-collector.내계정.workers.dev",
   "ingest_token": "GitHub Secrets 의 INGEST_TOKEN 과 같은 값",
-  "room_title_keyword": "서충주",
+  "room_title_keyword": "피클, 뮤즈, AI로 돈",
   "room_name": "",
   "interval_minutes": 10,
   "idle_seconds_before_capture": 5,

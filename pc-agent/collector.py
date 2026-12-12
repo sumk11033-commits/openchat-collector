@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.0.0
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.1.0
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+여러 방 한꺼번에 (v1.1.0)
+------------------------
+  · room_title_keyword 에 쉼표로 키워드를 여러 개 적으면  (예: "피클, 뮤즈, AI로 돈")
+    키워드마다 맞는 창을 중복 없이 모아  1번방 → 2번방 → …  순서로 차례로 수집합니다.
+  · 키워드를 비우거나 "*" 로 두면 지금 열려 있는 카카오톡 채팅방(메인 창 제외)을 전부 수집합니다.
+  · room_name 을 비워 두면 방마다 창 제목을 그대로 방 이름으로 써서 따로따로 쌓입니다.
 
 사용법
 ------
@@ -50,7 +57,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 IS_WINDOWS = os.name == "nt"
 
 # 카카오톡 메인 창 제목(방 창과 구분하기 위해 제외)
@@ -154,6 +161,8 @@ def load_config(path: Optional[Path] = None) -> Optional[dict]:
         return None
     cfg = dict(DEFAULT_CONFIG)
     cfg.update({k: v for k, v in raw.items() if v is not None})
+    # 손으로 고친 config.json 의 worker_url 끝에 '/' 가 남아 있어도 /ingest 가 깨지지 않게
+    cfg["worker_url"] = normalize_worker_url(str(cfg.get("worker_url") or ""))
     return cfg
 
 
@@ -206,9 +215,20 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
         if url.startswith("https://") or url.startswith("http://"):
             break
         print("  https:// 로 시작하는 주소를 넣어 주세요.")
+    print("  (주소 끝에 / 가 붙어 있어도 알아서 정리합니다)")
     token = _ask("② INGEST_TOKEN (GitHub Secrets 에 넣은 값과 같게)")
-    keyword = _ask("③ 방 제목 키워드 (카카오톡 창 제목에 들어 있는 글자)", str(base.get("room_title_keyword") or ""))
-    room_name = _ask("④ 서버에 기록할 방 이름 (비우면 창 제목 그대로)", str(base.get("room_name") or ""))
+    print()
+    print(" ③ 은 카카오톡 채팅 창 제목에 들어 있는 글자입니다.  예) 피클, 뮤즈, AI로 돈")
+    print("    쉼표(,)로 여러 방을 적을 수 있고, 비우거나 * 로 두면 열려 있는 채팅방을 전부 모읍니다.")
+    keyword = _ask(
+        "③ 방 제목 키워드 (쉼표로 여러 개 가능, 비우면 열린 채팅방 전부 수집)",
+        str(base.get("room_title_keyword") or ""),
+    )
+    print(" ④ 는 서버에 쌓일 방 이름입니다. 방마다 창 제목 그대로 두려면 그냥 엔터를 누르세요.")
+    room_name = _ask(
+        "④ 서버에 기록할 방 이름 (비우면 각 방 제목 그대로 — 다중 방은 비워두기 권장)",
+        str(base.get("room_name") or ""),
+    )
     interval = _ask_int("⑤ 수집 주기(분)", int(base.get("interval_minutes") or 10), 1, 1440)
     export_dir = _ask("⑥ 대화를 저장할 폴더", str(base.get("export_dir") or "./exports"))
 
@@ -225,6 +245,7 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
     )
     path = save_config(cfg)
     print()
+    print(f"수집 범위: {describe_room_mode(cfg.get('room_title_keyword'))}")
     print(f"저장했습니다: {path}")
     print("이 파일에는 토큰이 들어 있습니다. 남에게 보내지 마세요.")
     print()
@@ -237,8 +258,7 @@ def validate_config(cfg: dict) -> list:
         problems.append("worker_url 이 비어 있습니다.")
     if not cfg.get("ingest_token"):
         problems.append("ingest_token 이 비어 있습니다.")
-    if not cfg.get("room_title_keyword"):
-        problems.append("room_title_keyword 가 비어 있습니다.")
+    # room_title_keyword 는 비어 있어도 된다 — 그때는 열려 있는 채팅방을 전부 수집한다.
     try:
         if int(cfg.get("interval_minutes") or 0) < 1:
             problems.append("interval_minutes 는 1 이상이어야 합니다.")
@@ -440,28 +460,102 @@ def clean_room_title(title: str) -> str:
     return text.strip()
 
 
+#: room_title_keyword 를 이렇게 두면 '지금 열려 있는 채팅방 전부'를 수집한다.
+ALL_ROOMS_TOKENS = {"", "*"}
+
+
+def parse_room_keywords(value) -> list:
+    """방 제목 키워드 여러 개를 목록으로: '피클, 뮤즈,AI로 돈' → ['피클', '뮤즈', 'AI로 돈'].
+
+    빈토막과 '*' 는 버리고, 같은 키워드(대소문자 무시)는 한 번만 남긴다(적은 순서는 그대로).
+    """
+    out: list = []
+    seen = set()
+    for part in re.split(r"[,;\n]+", str(value or "")):
+        keyword = part.strip()
+        if not keyword or keyword == "*":
+            continue
+        lowered = keyword.lower()
+        if lowered in seen:
+            continue
+        seen.add(lowered)
+        out.append(keyword)
+    return out
+
+
+def collects_all_rooms(value) -> bool:
+    """키워드가 비었거나 '*' 이면 열려 있는 채팅방을 전부 수집한다."""
+    return str(value or "").strip().lower() in ALL_ROOMS_TOKENS
+
+
+def describe_room_mode(value) -> str:
+    """로그·설정 화면에 쓸 수집 범위 설명."""
+    if collects_all_rooms(value):
+        return "열려 있는 모든 채팅방"
+    keywords = parse_room_keywords(value)
+    return " + ".join(f"'{k}'" for k in keywords)
+
+
+def room_title_of(win: WinInfo) -> str:
+    """창 제목에서 안읽음 숫자·'카카오톡' 꼬리를 걷어낸 방 이름."""
+    return clean_room_title(win.title) or (win.title or "").strip()
+
+
+def is_chat_room_window(win: WinInfo) -> bool:
+    """수집 대상이 될 수 있는 카카오톡 채팅방 창인지(메인 창·빈 제목 제외)."""
+    if not is_kakao_window(win):
+        return False
+    title = (win.title or "").strip()
+    if not title:
+        return False
+    return title.lower() not in KAKAO_MAIN_TITLES
+
+
+def _window_identity(win: WinInfo) -> str:
+    return f"hwnd:{win.hwnd}" if win.hwnd else "title:" + (win.title or "").lower()
+
+
+def match_room_windows(windows: list, keyword_value) -> list:
+    """키워드에 맞는 카카오톡 채팅방 창을 중복 없이, 키워드 순서대로 모은다.
+
+    - 키워드가 비었거나 '*' 이면 열린 채팅방 전부(제목 순으로 같은 순서가 나오게 정렬)
+    - 키워드가 여러 개면 적은 순서대로, 키워드마다 제목이 정확히 같은 창을 먼저
+    - 한 창이 두 키워드에 걸려도 한 번만(1번방 → 2번방 → …)
+    """
+    rooms = [win for win in windows if is_chat_room_window(win)]
+    if collects_all_rooms(keyword_value):
+        return sorted(rooms, key=lambda win: (room_title_of(win).lower(), win.title))
+
+    picked: list = []
+    seen = set()
+    for keyword in parse_room_keywords(keyword_value):
+        needle = keyword.lower()
+        matched = []
+        for win in rooms:
+            title_l = (win.title or "").lower()
+            if needle not in title_l:
+                continue
+            exact = 0 if room_title_of(win).lower() == needle else 1
+            matched.append((exact, len(win.title), win))
+        matched.sort(key=lambda item: (item[0], item[1]))
+        for _, _, win in matched:
+            ident = _window_identity(win)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            picked.append(win)
+    return picked
+
+
+def find_room_windows(keyword_value=None) -> list:
+    """지금 열려 있는 창 중에서 수집할 방들을 고른다."""
+    return match_room_windows(enum_windows(), keyword_value)
+
+
 def find_chat_window(keyword: str) -> Optional[WinInfo]:
-    """제목에 keyword 가 들어 있는 카카오톡 채팅 창을 찾는다."""
-    keyword_l = (keyword or "").strip().lower()
-    if not keyword_l:
-        return None
-    candidates = []
-    for win in enum_windows():
-        if not is_kakao_window(win):
-            continue
-        title = win.title.strip()
-        if not title:
-            continue
-        if title.lower() in KAKAO_MAIN_TITLES:
-            continue
-        if keyword_l not in title.lower():
-            continue
-        exact = 0 if clean_room_title(title).lower() == keyword_l else 1
-        candidates.append((exact, len(title), win))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    return candidates[0][2]
+    """제목에 keyword 가 들어 있는 카카오톡 채팅 창 하나(가장 잘 맞는 창)."""
+    found = find_room_windows(keyword)
+    return found[0] if found else None
 
 
 def list_kakao_windows() -> list:
@@ -736,13 +830,21 @@ def wait_file_ready(path: Path, before, timeout: float = 40.0) -> bool:
     return False
 
 
-def export_chat(cfg: dict, win: WinInfo) -> Path:
-    """창을 포커스하고 Ctrl+S 로 대화를 파일에 저장한 뒤 경로를 돌려준다."""
+def export_chat(cfg: dict, win: WinInfo, room_label: str = "") -> Path:
+    """창을 포커스하고 Ctrl+S 로 대화를 파일에 저장한 뒤 경로를 돌려준다.
+
+    room_label 을 주면 그 이름으로 파일을 만든다(여러 방을 돌릴 때 방마다 다른 파일).
+    """
     Desktop, send_keys = _load_pywinauto()
     if Desktop is None:
         raise RuntimeError(f"pywinauto 를 불러오지 못했습니다: {_pywinauto_error}")
 
-    room_title = (cfg.get("room_name") or "").strip() or clean_room_title(win.title)
+    room_title = (
+        (room_label or "").strip()
+        or (cfg.get("room_name") or "").strip()
+        or clean_room_title(win.title)
+        or room_title_of(win)
+    )
     export_dir = resolve_path(cfg.get("export_dir") or "./exports")
     export_dir.mkdir(parents=True, exist_ok=True)
     target = export_dir / f"{safe_filename(room_title)}.txt"
@@ -882,33 +984,73 @@ def wait_until_idle(seconds: float, max_wait: float) -> bool:
     return True
 
 
-def run_once(cfg: dict, state: dict) -> Optional[int]:
-    """한 번 수집한다. 보낸 줄 수(또는 None)."""
-    if not IS_WINDOWS:
-        log.error("이 프로그램은 Windows 에서만 동작합니다.")
-        return None
-    if is_session_locked():
-        log.info("화면이 잠겨 있어 건너뜁니다. 잠금을 풀어 주세요.")
-        return None
+def room_display_name(cfg: dict, win: WinInfo, multi: bool = False) -> str:
+    """서버(room)에 기록할 방 이름.
 
-    keyword = str(cfg.get("room_title_keyword") or "").strip()
-    win = find_chat_window(keyword)
-    if win is None:
-        others = [f"{w.title} [{w.process}]" for w in list_kakao_windows()]
-        log.warning("제목에 '%s' 가 들어 있는 카카오톡 창을 찾지 못했습니다.", keyword)
-        if others:
-            log.warning("지금 열린 카카오톡 창: %s", " / ".join(others[:8]))
-        else:
-            log.warning("카카오톡이 실행 중인지, 그 오픈채팅방 창이 열려 있는지 확인해 주세요.")
-        return None
+    room_name 이 비어 있으면 창 제목 그대로. 여러 방을 돌릴 때 room_name 이 정해져 있으면
+    방들이 한 이름으로 섞이지 않도록 '이름 / 방제목' 으로 구분한다.
+    """
+    fixed = str(cfg.get("room_name") or "").strip()
+    title = room_title_of(win)
+    if not fixed:
+        return title
+    if not multi:
+        return fixed
+    return f"{fixed} / {title}"
 
-    room_state = state["rooms"].setdefault(keyword, {})
-    room = str(cfg.get("room_name") or "").strip() or clean_room_title(win.title)
+
+def _legacy_state_keys(cfg: dict) -> list:
+    """v1.0.x 는 state.json 의 키로 방 키워드를 썼다 — 업그레이드 뒤 이어서 보낼 수 있게 찾는다."""
+    raw = str(cfg.get("room_title_keyword") or "").strip()
+    keys: list = []
+    for candidate in [raw, *parse_room_keywords(raw)]:
+        if candidate and candidate not in keys:
+            keys.append(candidate)
+    return keys
+
+
+def adopt_legacy_state(cfg: dict, state: dict, windows: list) -> int:
+    """예전(키워드 키) 수집 지점을 새 키(방 제목)로 옮긴다. 옮긴 개수를 돌려준다."""
+    rooms = state.setdefault("rooms", {})
+    moved = 0
+    for legacy in _legacy_state_keys(cfg):
+        entry = rooms.get(legacy)
+        if not isinstance(entry, dict):
+            continue
+        legacy_l = legacy.lower()
+        target = None
+        for win in windows:
+            key = room_title_of(win)
+            if not key or key in rooms:
+                continue
+            recorded = str(entry.get("room") or "")
+            if legacy_l in (win.title or "").lower() or key.lower() == legacy_l or (recorded and recorded == key):
+                target = key
+                break
+        if target is None:
+            continue
+        rooms[target] = rooms.pop(legacy)
+        moved += 1
+        log.info("지난 설정의 수집 지점을 '%s' 방으로 옮겼습니다(이어서 수집).", target)
+    return moved
+
+
+def acquire_room_state(cfg: dict, state: dict, win: WinInfo) -> tuple:
+    """방별 수집 지점(state). 키는 방 제목이라 방끼리 섞이지 않는다."""
+    key = room_title_of(win) or str(cfg.get("room_title_keyword") or "")
+    return key, state["rooms"].setdefault(key, {})
+
+
+def collect_room(cfg: dict, state: dict, win: WinInfo, multi: bool = False) -> int:
+    """한 방을 저장(Ctrl+S)하고 새 줄을 보낸다. 보낸 줄 수를 돌려준다."""
+    room = room_display_name(cfg, win, multi)
+    file_label = room_title_of(win) if multi else ""
+    _key, room_state = acquire_room_state(cfg, state, win)
     log.info("방 '%s' (창: %s) 수집 시작", room, win.title)
 
     wait_until_idle(float(cfg.get("idle_seconds_before_capture") or 0), float(cfg.get("idle_max_wait_seconds") or 60))
 
-    path = export_chat(cfg, win)
+    path = export_chat(cfg, win, room_label=file_label)
     lines = read_lines(path)
     new_lines, why = pick_new_lines(lines, room_state)
     log.info("저장된 줄 %d개 · %s · 새 줄 %d개", len(lines), why, len(new_lines))
@@ -952,10 +1094,74 @@ def run_once(cfg: dict, state: dict) -> Optional[int]:
     return len(new_lines)
 
 
+def run_once(cfg: dict, state: dict) -> Optional[int]:
+    """한 회차 수집 — 열린 방을 순서대로 돌며 새 줄을 보낸다.
+
+    보낸 줄 수 합계를 돌려주고, 수집할 방이 없으면 None.
+    한 방이 실패해도 나머지 방은 계속하며, 모든 방이 실패할 때만 예외를 올린다.
+    """
+    if not IS_WINDOWS:
+        log.error("이 프로그램은 Windows 에서만 동작합니다.")
+        return None
+    if is_session_locked():
+        log.info("화면이 잠겨 있어 건너뜁니다. 잠금을 풀어 주세요.")
+        return None
+
+    keyword_value = cfg.get("room_title_keyword")
+    windows = find_room_windows(keyword_value)
+    if not windows:
+        others = [f"{w.title} [{w.process}]" for w in list_kakao_windows()]
+        log.warning("수집할 카카오톡 채팅방 창을 찾지 못했습니다 — 설정: %s", describe_room_mode(keyword_value))
+        if others:
+            log.warning("지금 열린 카카오톡 창: %s", " / ".join(others[:8]))
+        else:
+            log.warning("카카오톡이 실행 중인지, 수집할 오픈채팅방 창이 열려 있는지 확인해 주세요.")
+        if not collects_all_rooms(keyword_value):
+            log.warning("창 제목을 확인하려면 --list-windows 로 실행해 보세요.")
+        return None
+
+    adopt_legacy_state(cfg, state, windows)
+
+    multi = len(windows) > 1
+    if multi and str(cfg.get("room_name") or "").strip():
+        log.warning(
+            "room_name('%s')이 정해져 있지만 방이 %d개라 '이름 / 방제목' 으로 나눠 보냅니다. "
+            "방 제목 그대로 쓰려면 room_name 을 비워 두세요.",
+            str(cfg.get("room_name") or "").strip(),
+            len(windows),
+        )
+
+    log.info("이번 회차 수집 대상 %d개 방: %s", len(windows), " → ".join(room_title_of(w) for w in windows))
+
+    total = 0
+    failures: list = []
+    for index, win in enumerate(windows, 1):
+        log.info("--- [%d/%d] %s", index, len(windows), room_title_of(win))
+        try:
+            total += int(collect_room(cfg, state, win, multi=multi) or 0)
+        except Exception as exc:  # noqa: BLE001  (한 방이 실패해도 다음 방은 계속)
+            failures.append((room_title_of(win), exc))
+            log.error("방 '%s' 수집 실패(다음 방으로 건너뜁니다): %s", room_title_of(win), exc)
+            log.debug("%s", traceback.format_exc())
+            try:
+                _key, room_state = acquire_room_state(cfg, state, win)
+                room_state["last_error"] = str(exc)[:300]
+                room_state["last_run"] = datetime.now().isoformat(timespec="seconds")
+                save_state(cfg, state)
+            except Exception:  # noqa: BLE001
+                pass
+
+    if failures and len(failures) == len(windows):
+        raise RuntimeError(f"모든 방({len(windows)}개) 수집에 실패했습니다: {failures[0][1]}")
+    if failures:
+        log.warning("%d개 방은 수집하지 못했습니다 — 다음 회차에 다시 시도합니다.", len(failures))
+    return total
+
+
 # --------------------------------------------------------------------------------------
 # 진단
 # --------------------------------------------------------------------------------------
-def list_windows() -> None:
+def list_windows(config: Optional[Path] = None) -> None:
     print(f"{APP_NAME} v{VERSION} — 열려 있는 창 목록")
     if not IS_WINDOWS:
         print("Windows 에서 실행해야 창 목록을 볼 수 있습니다.")
@@ -967,6 +1173,19 @@ def list_windows() -> None:
         print("  (없음) 카카오톡을 실행하고 오픈채팅방 창을 열어 주세요.")
     for win in kakao:
         print(f"  - 제목: {win.title!r}  클래스: {win.class_name}  프로세스: {win.process}  최소화: {win.minimized}")
+
+    cfg = load_config(config)
+    if cfg:
+        keyword_value = cfg.get("room_title_keyword")
+        matched = match_room_windows(kakao, keyword_value)
+        print(f"\n[수집 대상] 설정 기준 {describe_room_mode(keyword_value)} → {len(matched)}개 방")
+        for index, win in enumerate(matched, 1):
+            print(f"  {index}. {room_title_of(win)!r}")
+        if not matched:
+            print("  (없음) 수집할 방 창을 열어 두고 다시 확인해 보세요.")
+    else:
+        print("\n[수집 대상] 설정 파일이 아직 없습니다 — 위 제목을 보고 ③ 방 제목 키워드를 정하세요.")
+
     print("\n[전체 창 제목 (앞 40개)]")
     for win in windows[:40]:
         print(f"  - {win.title!r}  [{win.process or '?'}]")
@@ -1015,7 +1234,7 @@ def selftest() -> int:
     if cfg:
         print(f"  설정 파일 : {config_path()}")
         print(f"  Worker    : {cfg.get('worker_url') or '(비어 있음)'}")
-        print(f"  방 키워드 : {cfg.get('room_title_keyword') or '(비어 있음)'}")
+        print(f"  방 키워드 : {cfg.get('room_title_keyword') or '(비어 있음)'}  →  {describe_room_mode(cfg.get('room_title_keyword'))}")
         problems = validate_config(cfg)
         if problems:
             print("  설정 문제 : " + ", ".join(problems))
@@ -1072,7 +1291,7 @@ def main(argv: Optional[list] = None) -> int:
     setup_logging(args.verbose)
 
     if args.list_windows:
-        list_windows()
+        list_windows(Path(args.config).resolve() if args.config else None)
         return 0
     if args.selftest:
         return selftest()
@@ -1105,7 +1324,7 @@ def main(argv: Optional[list] = None) -> int:
     interval = max(1, int(cfg.get("interval_minutes") or 10))
 
     log.info("=" * 60)
-    log.info("%s v%s 시작 — 주기 %d분, 방 키워드 '%s'", APP_NAME, VERSION, interval, cfg.get("room_title_keyword"))
+    log.info("%s v%s 시작 — 주기 %d분, 수집 범위 %s", APP_NAME, VERSION, interval, describe_room_mode(cfg.get("room_title_keyword")))
     log.info("Worker: %s", normalize_worker_url(cfg.get("worker_url") or ""))
     log.info("로그 파일: %s", data_dir() / "collector.log")
     log.info("=" * 60)
@@ -1127,13 +1346,6 @@ def main(argv: Optional[list] = None) -> int:
         except Exception as exc:  # noqa: BLE001
             log.error("수집 중 문제가 생겼습니다: %s", exc)
             log.debug("%s", traceback.format_exc())
-            room_state = state["rooms"].setdefault(str(cfg.get("room_title_keyword") or ""), {})
-            room_state["last_error"] = str(exc)[:300]
-            room_state["last_run"] = datetime.now().isoformat(timespec="seconds")
-            try:
-                save_state(cfg, state)
-            except Exception:  # noqa: BLE001
-                pass
         log.info("다음 수집: %s (약 %d분 뒤) — 창을 닫지 마세요.", next_run_text(interval), interval)
         try:
             time.sleep(interval * 60)
