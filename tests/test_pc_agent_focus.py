@@ -132,8 +132,8 @@ def names(calls):
 # --------------------------------------------------------------------------------------
 # _focus_once
 # --------------------------------------------------------------------------------------
-def test_version_is_1_1_1():
-    assert C.VERSION == "1.1.1"
+def test_version_is_1_2_0():
+    assert C.VERSION == "1.2.0"
 
 
 def test_focus_once_taps_alt_before_foreground(win32):

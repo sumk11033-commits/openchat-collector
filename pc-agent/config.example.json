@@ -2,6 +2,7 @@
   "_안내": "이 파일을 config.json 으로 복사한 뒤 값을 채우세요. 빈 칸만 채우면 됩니다.",
   "_안내_방키워드": "room_title_keyword: 쉼표로 여러 방 가능(\"피클, 뮤즈, AI로 돈\"). 비우거나 \"*\" 이면 지금 열려 있는 채팅방 전부를 수집합니다.",
   "_안내_방이름": "room_name: 비우면 각 방 제목 그대로 저장합니다(여러 방은 비워두기 권장).",
+  "_안내_자동업데이트": "auto_update: 실행 파일(.exe)로 돌 때 새 버전을 스스로 확인합니다(기본 켜짐). update_check_minutes: 몇 분에 한 번 확인할지(기본 30, 0이면 매 회차). github_token: 저장소가 비공개라 'pc-latest' 릴리스를 읽으려면 필요합니다 — GitHub → Settings → Developer settings → Fine-grained tokens → 이 저장소만 → Contents: Read-only.",
   "worker_url": "https://openchat-collector.내계정.workers.dev",
   "ingest_token": "GitHub Secrets 의 INGEST_TOKEN 과 같은 값",
   "room_title_keyword": "피클, 뮤즈, AI로 돈",
@@ -14,5 +15,10 @@
   "max_lines_per_run": 5000,
   "save_dialog_timeout_seconds": 25,
   "overwrite_confirm": true,
-  "state_file": "./state.json"
+  "state_file": "./state.json",
+  "auto_update": true,
+  "update_check_minutes": 30,
+  "update_repo": "sumk11033-commits/openchat-collector",
+  "github_token": "",
+  "update_check_url": ""
 }

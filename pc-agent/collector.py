@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.1.1
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.0
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+자동 업데이트 (v1.2.0)
+--------------------
+  · 실행 파일(.exe)로 돌 때만, 시작할 때와 수집 회차를 시작할 때(기본 30분에 한 번)
+    GitHub Releases 의 'pc-latest' 릴리스에 올라온 OpenChatCollector.exe 를 확인합니다.
+  · 지금 실행 중인 exe 의 SHA-256 과 릴리스 자산의 digest(sha256:…)를 비교해 다를 때만
+    새 파일을 내려받고, 크기·sha256 을 다시 검증한 뒤에만 교체합니다.
+  · 교체는 update_collector.bat 이 맡습니다(ping 대기 → move /y → 새 exe 실행 → bat 자기 삭제).
+  · 네트워크 오류·속도 제한(403)·인증 실패(404)는 경고만 남기고 수집을 그대로 계속합니다.
+  · config.json 의 auto_update 를 false 로 두면 확인하지 않습니다.
+    저장소가 비공개라면 github_token(Contents: Read-only)을 넣어야 업데이트를 읽을 수 있습니다.
 
 여러 방 한꺼번에 (v1.1.0)
 ------------------------
@@ -21,6 +32,8 @@
   OpenChatCollector.exe --setup          설정(config.json)을 다시 만들기
   OpenChatCollector.exe --list-windows   지금 열려 있는카카오톡 창 제목 보기 (방 이름 확인용)
   OpenChatCollector.exe --selftest       설치 환경 점검 (카카오톡을 조작하지 않음)
+  OpenChatCollector.exe --check-update   새 버전이 있는지만 확인 (내려받지 않음)
+  OpenChatCollector.exe --update-now     지금 확인하고 새 버전이 있으면 바로 교체·재시작
   OpenChatCollector.exe --verbose        자세한 로그
 
 준비물
@@ -48,6 +61,7 @@ import logging.handlers
 import os
 import platform
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -57,7 +71,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -84,6 +98,12 @@ DEFAULT_CONFIG = {
     "save_dialog_timeout_seconds": 25,
     "overwrite_confirm": True,
     "state_file": "./state.json",
+    # --- 자동 업데이트 (v1.2.0) ---
+    "auto_update": True,
+    "update_check_minutes": 30,
+    "update_repo": "sumk11033-commits/openchat-collector",
+    "github_token": "",
+    "update_check_url": "",
 }
 
 log = logging.getLogger("collector")
@@ -187,6 +207,24 @@ def normalize_worker_url(url: str) -> str:
     return url
 
 
+def as_bool(value, default: bool = False) -> bool:
+    """config.json 의 True/False 는 물론 "false"·"0"·"off" 같은 글자도 뜻대로 읽는다."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("", "none", "null"):
+        return default  # 비어 있으면 정한 기본값을 쓴다
+    if text in ("1", "true", "yes", "y", "on", "ok"):
+        return True
+    if text in ("0", "false", "no", "n", "off"):
+        return False
+    return default
+
+
 def _ask(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
     try:
@@ -238,6 +276,10 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
     )
     interval = _ask_int("⑤ 수집 주기(분)", int(base.get("interval_minutes") or 10), 1, 1440)
     export_dir = _ask("⑥ 대화를 저장할 폴더", str(base.get("export_dir") or "./exports"))
+    print(" ⑦ 은 새 버전 자동 업데이트에만 씁니다. 저장소가 비공개라 토큰이 있어야 확인됩니다.")
+    print("    GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens")
+    print("    → 이 저장소만 선택 → Contents: Read-only → 생성한 토큰을 붙여 넣으세요. (모르면 엔터)")
+    github_token = _ask("⑦ GitHub 토큰 (자동 업데이트용, 없으면 엔터)", str(base.get("github_token") or ""))
 
     cfg = dict(base)
     cfg.update(
@@ -248,6 +290,7 @@ def interactive_setup(base: Optional[dict] = None) -> dict:
             "room_name": room_name.strip(),
             "interval_minutes": interval,
             "export_dir": export_dir,
+            "github_token": github_token.strip(),
         }
     )
     path = save_config(cfg)
@@ -1340,6 +1383,7 @@ def selftest() -> int:
     print(f"  폴더      : {data_dir()}")
     print(f"  파이썬    : {platform.python_version()} / {platform.platform()}")
     print(f"  Windows   : {IS_WINDOWS}")
+    print(f"  실행 형태 : {'exe (자동 업데이트 켜짐)' if is_frozen() else '스크립트 (자동 업데이트 건너뜀)'}")
     ok = True
 
     try:
@@ -1381,6 +1425,7 @@ def selftest() -> int:
         problems = validate_config(cfg)
         if problems:
             print("  설정 문제 : " + ", ".join(problems))
+        print(f"  자동 업데이트: {describe_update_setting(cfg)}")
     else:
         print(f"  설정 파일 : 아직 없음 ({config_path()}) — 처음 실행하면 만들어집니다")
 
@@ -1407,6 +1452,523 @@ def test_worker(cfg: dict) -> int:
 
 
 # --------------------------------------------------------------------------------------
+# 자동 업데이트 (v1.2.0)
+# --------------------------------------------------------------------------------------
+# GitHub App 에 workflows 권한이 없어 워크플로는 그대로 두고, 이미 올라가 있는
+# 'pc-latest' 릴리스(OpenChatCollector.exe)를 Releases API 로 확인한다.
+#   API   https://api.github.com/repos/<repo>/releases/tags/pc-latest
+#   자산  OpenChatCollector.exe  (digest = "sha256:...")
+# 저장소가 비공개면 토큰이 있어야 읽을 수 있으므로 config.json 의 github_token 을 쓴다.
+# --------------------------------------------------------------------------------------
+UPDATE_TAG = "pc-latest"
+DEFAULT_UPDATE_REPO = "sumk11033-commits/openchat-collector"
+UPDATE_ASSET_NAME = "OpenChatCollector.exe"
+UPDATE_API_TEMPLATE = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
+UPDATE_BATCH_NAME = "update_collector.bat"
+UPDATE_NEW_SUFFIX = ".new"
+UPDATE_OLD_SUFFIX = ".old"
+#: digest 가 없는 응답에서 '시각'으로 판단할 때의 여유(초) — 저장·복사 시각 오차를 넘긴다.
+UPDATE_TIME_TOLERANCE = 90.0
+#: 자동 확인이 너무 자주 돌지 않게 하는 최소 간격(분). 0 이면 회차마다 확인.
+UPDATE_CHECK_MINUTES_DEFAULT = 30
+
+#: 마지막으로 확인한 시각(모노토닉 아님 — 테스트·로그용 값)
+_last_update_check = 0.0
+
+
+class UpdateError(RuntimeError):
+    """업데이트 확인·다운로드 실패. kind 로 원인을 구분한다.
+
+    kind: network(연결 실패) · auth(토큰/비공개 접근) · not_found(릴리스·자산 없음)
+          · rate_limit(속도 제한) · http(그 밖의 오류 응답) · verify(검증 불일치) · platform
+    """
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def is_frozen() -> bool:
+    """PyInstaller 로 만든 exe 로 돌고 있는지(자동 업데이트는 exe 일 때만)."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def format_size(num_bytes) -> str:
+    try:
+        value = float(num_bytes)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} GB"
+
+
+def parse_digest(value) -> str:
+    """'sha256:ab…' · 'sha256=ab…' · 맨 hex 를 64자 소문자 hex 로. 아니면 빈 값."""
+    text = str(value or "").strip().lower()
+    if "=" in text and ":" not in text:
+        text = text.split("=", 1)[1].strip()
+    if text.startswith("sha256:"):
+        text = text.split(":", 1)[1].strip()
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
+
+
+def parse_iso_time(value) -> float:
+    """'2026-12-12T11:38:24Z' → epoch 초. 못 읽으면 0.0."""
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def file_sha256(path, chunk_size: int = 1024 * 1024) -> str:
+    """파일의 SHA-256 (16MB exe 도 1MB씩 읽어 메모리를 아낀다)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def local_file_info(path) -> dict:
+    """실행 중인 exe 의 sha256·크기·수정시각."""
+    target = Path(path)
+    stat = target.stat()
+    return {
+        "path": str(target),
+        "sha256": file_sha256(target),
+        "size": int(stat.st_size),
+        "mtime": float(stat.st_mtime),
+    }
+
+
+def github_token(cfg: dict) -> str:
+    """업데이트 확인용 토큰 — config.json 의 github_token, 없으면 환경변수 OPENCHAT_GITHUB_TOKEN."""
+    token = str(cfg.get("github_token") or "").strip()
+    if token:
+        return token
+    return str(os.environ.get("OPENCHAT_GITHUB_TOKEN") or "").strip()
+
+
+def github_headers(cfg: dict, accept: str = "application/vnd.github+json") -> dict:
+    headers = {
+        "Accept": accept,
+        "User-Agent": f"{APP_NAME}/{VERSION}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    token = github_token(cfg)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def update_api_url(cfg: dict) -> str:
+    """릴리스 정보를 읽을 주소. update_check_url 로 다른 주소를 쓸 수도 있다."""
+    custom = str(cfg.get("update_check_url") or "").strip()
+    if custom:
+        return custom
+    repo = str(cfg.get("update_repo") or DEFAULT_UPDATE_REPO).strip().strip("/")
+    return UPDATE_API_TEMPLATE.format(repo=repo, tag=UPDATE_TAG)
+
+
+def pick_exe_asset(assets, name: str = UPDATE_ASSET_NAME):
+    """릴리스 자산 목록에서 받을 exe 를 고른다(assets[0] 은 config.example.json 일 수 있다)."""
+    items = [asset for asset in (assets or []) if isinstance(asset, dict)]
+    wanted = name.lower()
+    for asset in items:
+        if str(asset.get("name") or "").strip().lower() == wanted:
+            return asset
+    exes = [asset for asset in items if str(asset.get("name") or "").lower().endswith(".exe")]
+    return exes[0] if len(exes) == 1 else None
+
+
+def fetch_release_info(cfg: dict, timeout: float = 20.0) -> dict:
+    """pc-latest 릴리스의 exe 자산 정보를 읽는다. 실패는 UpdateError 로 원인을 남긴다."""
+    import requests  # 테스트·--selftest 에서 가짜 모듈로 바꾸기 쉽게 안에서 import
+
+    url = update_api_url(cfg)
+    token = github_token(cfg)
+    try:
+        response = requests.get(url, headers=github_headers(cfg), timeout=timeout)
+    except Exception as exc:  # noqa: BLE001  (연결 실패·timeout·DNS)
+        raise UpdateError("network", f"업데이트 서버에 연결하지 못했습니다: {exc}") from exc
+
+    status = int(getattr(response, "status_code", 0) or 0)
+    if status == 404:
+        if not token:
+            raise UpdateError(
+                "auth",
+                "저장소가 비공개라 업데이트 정보를 읽지 못했습니다(404). "
+                "config.json 의 github_token(Contents: Read-only)을 채우면 자동 업데이트가 켜집니다.",
+            )
+        raise UpdateError("not_found", "'pc-latest' 릴리스나 OpenChatCollector.exe 를 찾지 못했습니다(404). 토큰 권한(Contents: Read)을 확인해 주세요.")
+    if status in (401, 403):
+        remaining = ""
+        try:
+            remaining = str(response.headers.get("X-RateLimit-Remaining") or "")
+        except Exception:  # noqa: BLE001
+            remaining = ""
+        if remaining.strip() == "0":
+            raise UpdateError("rate_limit", "GitHub 요청 한도를 넘었습니다(403). 다음 시간에 다시 확인하거나 github_token 을 넣어 주세요.")
+        raise UpdateError("auth", f"업데이트 정보를 읽을 권한이 없습니다({status}). github_token 을 확인해 주세요.")
+    if status >= 400:
+        body = str(getattr(response, "text", "") or "")[:150]
+        raise UpdateError("http", f"업데이트 확인 실패: HTTP {status} {body}")
+
+    try:
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise UpdateError("http", f"업데이트 응답을 해석하지 못했습니다: {exc}") from exc
+    if not isinstance(data, dict):
+        raise UpdateError("http", "업데이트 응답 형식이 예상과 다릅니다.")
+
+    asset = pick_exe_asset(data.get("assets"))
+    if asset is None:
+        raise UpdateError("not_found", "'pc-latest' 릴리스에 OpenChatCollector.exe 가 없습니다.")
+    return {
+        "tag": str(data.get("tag_name") or UPDATE_TAG),
+        "updated_at": str(data.get("updated_at") or ""),
+        "asset": asset,
+    }
+
+
+def decide_update(local: dict, asset: dict, tolerance: float = UPDATE_TIME_TOLERANCE) -> tuple:
+    """지금 exe 와 릴리스 자산을 비교한다 → (새로 받아야 하는지, 사람이 읽을 이유).
+
+    digest(sha256) 가 있으면 해시로만 판단(가장 확실). 없으면 크기 → 릴리스 시각 순서로 본다.
+    """
+    digest = parse_digest(asset.get("digest"))
+    if digest:
+        if digest == str(local.get("sha256") or ""):
+            return False, "이미 최신입니다(sha256 일치)"
+        return True, "실행 파일과 sha256 이 다릅니다"
+
+    try:
+        remote_size = int(asset.get("size") or 0)
+    except (TypeError, ValueError):
+        remote_size = 0
+    local_size = int(local.get("size") or 0)
+    if remote_size and local_size and remote_size != local_size:
+        return True, f"크기가 다릅니다({local_size:,} → {remote_size:,}바이트)"
+
+    remote_time = parse_iso_time(asset.get("updated_at") or asset.get("created_at"))
+    local_time = float(local.get("mtime") or 0)
+    if remote_time and local_time and remote_time > local_time + tolerance:
+        return True, "릴리스 시각이 실행 파일보다 최근입니다"
+    return False, "크기·시각이 같아 최신으로 봅니다"
+
+
+def download_update(cfg: dict, asset: dict, dest, timeout: float = 120.0, chunk_size: int = 256 * 1024) -> dict:
+    """새 exe 를 dest 로 내려받고 크기·sha256 을 검증한다. 검증에 실패하면 파일을 남기지 않는다."""
+    import requests
+
+    url = str(asset.get("browser_download_url") or asset.get("url") or "").strip()
+    if not url:
+        raise UpdateError("not_found", "내려받을 파일 주소가 없습니다.")
+
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    headers = github_headers(cfg, accept="application/octet-stream")
+    digest = hashlib.sha256()
+    written = 0
+
+    try:
+        response = requests.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status in (401, 403, 404):
+            raise UpdateError("auth", f"새 버전을 내려받지 못했습니다(HTTP {status}). github_token 권한(Contents: Read)을 확인해 주세요.")
+        if status >= 400:
+            raise UpdateError("http", f"새 버전을 내려받지 못했습니다(HTTP {status}).")
+        with open(partial, "wb") as handle:
+            for block in response.iter_content(chunk_size):
+                if not block:
+                    continue
+                handle.write(block)
+                digest.update(block)
+                written += len(block)
+    except UpdateError:
+        partial.unlink(missing_ok=True)
+        raise
+    except Exception as exc:  # noqa: BLE001  (도중에 끊김·timeout)
+        partial.unlink(missing_ok=True)
+        raise UpdateError("network", f"내려받는 중에 연결이 끊겼습니다: {exc}") from exc
+
+    expected_size = 0
+    try:
+        expected_size = int(asset.get("size") or 0)
+    except (TypeError, ValueError):
+        expected_size = 0
+    if expected_size and written != expected_size:
+        partial.unlink(missing_ok=True)
+        raise UpdateError("verify", f"내려받은 크기가 다릅니다({written} ≠ {expected_size}바이트).")
+    expected_digest = parse_digest(asset.get("digest"))
+    if expected_digest and digest.hexdigest() != expected_digest:
+        partial.unlink(missing_ok=True)
+        raise UpdateError("verify", "내려받은 파일의 sha256 이 릴리스 정보와 다릅니다(전송 중 손상).")
+    if written < 100 * 1024:
+        partial.unlink(missing_ok=True)
+        raise UpdateError("verify", f"내려받은 파일이 너무 작습니다({written}바이트).")
+
+    os.replace(partial, target)
+    return {"path": str(target), "size": written, "sha256": digest.hexdigest()}
+
+
+def cleanup_leftover_files(directory=None) -> list:
+    """지난 업데이트가 남긴 파일(*.new · *.exe.old · update_collector.bat)을 지운다."""
+    base = Path(directory or app_dir())
+    exe_name = Path(sys.executable).name if is_frozen() else f"{APP_NAME}.exe"
+    names = [
+        f"{exe_name}{UPDATE_NEW_SUFFIX}",
+        f"{exe_name}{UPDATE_NEW_SUFFIX}.part",
+        f"{exe_name}{UPDATE_OLD_SUFFIX}",
+        f"{exe_name}.old",
+        UPDATE_BATCH_NAME,
+    ]
+    removed: list = []
+    for name in names:
+        path = base / name
+        try:
+            if not path.is_file():
+                continue
+            # 방금 띄운 교체 배치는 cmd 가 아직 읽고 있을 수 있어 1분은 건너뛴다(스스로 지움)
+            if name == UPDATE_BATCH_NAME and (time.time() - path.stat().st_mtime) < 60:
+                continue
+            path.unlink()
+            removed.append(name)
+        except OSError as exc:
+            log.debug("남은 파일을 지우지 못했습니다(%s): %s", name, exc)
+    try:
+        for path in base.glob("*.exe.old*"):
+            if path.is_file():
+                path.unlink()
+                removed.append(path.name)
+    except OSError as exc:
+        log.debug("*.exe.old 정리 실패: %s", exc)
+    if removed:
+        log.info("지난 업데이트가 남긴 파일을 정리했습니다: %s", ", ".join(dict.fromkeys(removed)))
+    return removed
+
+
+def _batch_arg(arg) -> str:
+    """배치 파일에 넣을 인자 하나 — 따옴표·특수문자는 걷어내 안전하게."""
+    text = str(arg)
+    for ch in ('"', "&", "|", "<", ">", "^", "\r", "\n", "\t"):
+        text = text.replace(ch, "")
+    text = text.replace("%", "%%")
+    return f'"{text}"' if " " in text else text
+
+
+def build_update_batch(target, new_file, args=None, wait_seconds: int = 5, retries: int = 20) -> str:
+    """교체용 배치 스크립트 본문: ping 대기 → move /y 로 덮어쓰기 → 새 exe 실행 → bat 자기 삭제."""
+    target = Path(target)
+    new_file = Path(new_file)
+    restart_args = " ".join(_batch_arg(arg) for arg in (args or []) if str(arg).strip())
+    start_line = f'start "" "%TARGET%"' + (f" {restart_args}" if restart_args else "")
+    lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        "setlocal",
+        f"rem {APP_NAME} v{VERSION} 자동 업데이트 — 새 exe 로 바꾸고 다시 실행합니다.",
+        f'set "TARGET={target}"',
+        f'set "NEWFILE={new_file}"',
+        "set /a TRY=0",
+        f"ping -n {max(2, int(wait_seconds) + 1)} 127.0.0.1 >nul",
+        ":retry",
+        "set /a TRY+=1",
+        'move /y "%NEWFILE%" "%TARGET%" >nul 2>&1',
+        "if not errorlevel 1 goto done",
+        f"if %TRY% GEQ {max(1, int(retries))} goto failed",
+        "ping -n 3 127.0.0.1 >nul",
+        "goto retry",
+        ":done",
+        start_line,
+        f'echo [%date% %time%] v{VERSION} → 새 실행 파일로 교체 완료 >> "%~dp0update.log"',
+        "goto cleanup",
+        ":failed",
+        f'echo [%date% %time%] 새 실행 파일로 바꾸지 못했습니다(TRY=%TRY%) — OpenChatCollector.exe.new 를 직접 덮어쓸 수 있습니다. >> "%~dp0update.log"',
+        f"echo [{APP_NAME}] 새 실행 파일로 바꾸지 못했습니다. OpenChatCollector.exe.new 를 직접 덮어쓰거나 다시 실행해 주세요.",
+        "ping -n 8 127.0.0.1 >nul",
+        ":cleanup",
+        '(goto) 2>nul & del "%~f0"',
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
+def start_update_batch(target, new_file, args=None, work_dir=None) -> Path:
+    """교체 배치를 만들어 띄운다(Windows 만). 띄우고 나면 현재 프로세스는 종료해야 한다."""
+    if not IS_WINDOWS:
+        raise UpdateError("platform", "자동 업데이트 교체는 Windows 에서만 동작합니다.")
+    base = Path(work_dir or app_dir())
+    base.mkdir(parents=True, exist_ok=True)
+    batch = base / UPDATE_BATCH_NAME
+    batch.write_text(build_update_batch(target, new_file, args=args), encoding="utf-8", newline="")
+    # 콘솔을 새로 띄워 이 프로세스가 끝나도 계속 움직이게 한다.
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    subprocess.Popen(  # noqa: S603,S607  (우리가 방금 만든 bat 파일)
+        ["cmd.exe", "/c", str(batch)],
+        cwd=str(batch.parent),
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        close_fds=True,
+    )
+    log.info("교체 스크립트를 띄웠습니다: %s", batch)
+    return batch
+
+
+def check_for_update(
+    cfg: dict,
+    allow_apply: bool = True,
+    restart_args=None,
+    work_dir=None,
+    exe_path=None,
+    require_frozen: bool = True,
+) -> dict:
+    """업데이트를 한 번 확인한다. allow_apply 이면 검증 후 교체 스크립트까지 띄운다.
+
+    반환: {"status": up-to-date|available|updated|skipped|error, ...}
+    네트워크·권한 문제는 예외를 올리지 않고 status=error 로 알려 수집을 막지 않는다.
+    """
+    if require_frozen and not is_frozen():
+        return {"status": "skipped", "detail": "실행 파일(.exe)이 아니라 자동 업데이트를 건너뜁니다"}
+
+    exe = Path(exe_path or sys.executable)
+    try:
+        info = fetch_release_info(cfg)
+    except UpdateError as exc:
+        log.warning("자동 업데이트 확인 실패(%s): %s", exc.kind, exc)
+        return {"status": "error", "kind": exc.kind, "detail": str(exc)}
+
+    asset = info["asset"]
+    try:
+        local = local_file_info(exe)
+    except OSError as exc:
+        log.warning("자동 업데이트: 실행 파일을 읽지 못했습니다(%s) — 건너뜁니다.", exc)
+        return {"status": "error", "kind": "local", "detail": f"실행 파일을 읽지 못했습니다: {exc}"}
+
+    needs_update, reason = decide_update(local, asset)
+    log.info(
+        "자동 업데이트 확인: 현재 v%s(%s, %s) · 릴리스 %s · %s",
+        VERSION,
+        format_size(local.get("size")),
+        str(local.get("sha256") or "")[:12],
+        info.get("tag"),
+        reason,
+    )
+    if not needs_update:
+        return {"status": "up-to-date", "detail": reason, "asset": asset, "local": local}
+    if not allow_apply:
+        return {"status": "available", "detail": reason, "asset": asset, "local": local}
+
+    new_path = exe.with_name(exe.name + UPDATE_NEW_SUFFIX)
+    try:
+        got = download_update(cfg, asset, new_path)
+    except UpdateError as exc:
+        log.warning("자동 업데이트 내려받기 실패(%s): %s — 이번 회차는 그대로 수집합니다.", exc.kind, exc)
+        return {"status": "error", "kind": exc.kind, "detail": str(exc), "asset": asset}
+
+    if got["sha256"] == str(local.get("sha256") or ""):
+        # digest 없이 시각으로만 판단했는데 실제로는 같은 파일이었던 경우
+        Path(got["path"]).unlink(missing_ok=True)
+        log.info("자동 업데이트: 내려받아 보니 지금 파일과 같습니다 — 그대로 둡니다.")
+        return {"status": "up-to-date", "detail": "내려받은 파일이 지금과 같습니다", "asset": asset}
+
+    try:
+        batch = start_update_batch(exe, new_path, args=restart_args, work_dir=work_dir)
+    except UpdateError as exc:
+        log.warning("자동 업데이트: 교체를 시작하지 못했습니다(%s) — 다음에 다시 시도합니다.", exc)
+        return {"status": "error", "kind": exc.kind, "detail": str(exc), "asset": asset}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("자동 업데이트: 교체 스크립트를 띄우지 못했습니다(%s) — 다음에 다시 시도합니다.", exc)
+        return {"status": "error", "kind": "apply", "detail": str(exc), "asset": asset}
+
+    log.info(
+        "새 버전을 내려받아 검증했습니다(sha256 %s…, %s). 교체 뒤 새 실행 파일로 다시 시작합니다.",
+        got["sha256"][:12],
+        format_size(got["size"]),
+    )
+    return {
+        "status": "updated",
+        "detail": reason,
+        "asset": asset,
+        "sha256": got["sha256"],
+        "size": got["size"],
+        "batch": str(batch),
+        "new_file": got["path"],
+    }
+
+
+def maybe_auto_update(cfg: dict, restart_args=None, work_dir=None, force: bool = False, now: Optional[float] = None, exe_path=None) -> dict:
+    """설정·실행 형태·확인 간격을 보고 필요할 때만 확인한다(수집을 막지 않는다)."""
+    global _last_update_check
+    if not is_frozen():
+        return {"status": "skipped", "detail": "실행 파일(.exe)이 아니라 자동 업데이트를 건너뜁니다"}
+    if not force and not as_bool(cfg.get("auto_update"), True):
+        return {"status": "disabled", "detail": "config.json 의 auto_update 가 false 입니다"}
+
+    try:
+        minutes = float(int(cfg.get("update_check_minutes") if cfg.get("update_check_minutes") is not None else UPDATE_CHECK_MINUTES_DEFAULT))
+    except (TypeError, ValueError):
+        minutes = float(UPDATE_CHECK_MINUTES_DEFAULT)
+    current = time.time() if now is None else float(now)
+    if not force and minutes > 0 and _last_update_check and (current - _last_update_check) < minutes * 60:
+        return {"status": "throttled", "detail": f"{int(minutes)}분에 한 번만 확인합니다"}
+
+    _last_update_check = current
+    try:
+        return check_for_update(cfg, allow_apply=True, restart_args=restart_args, work_dir=work_dir, exe_path=exe_path)
+    except Exception as exc:  # noqa: BLE001  (예상 못 한 오류도 수집을 막지 않는다)
+        log.warning("자동 업데이트 확인 중 예상 못 한 문제(무시하고 수집 계속): %s", exc)
+        log.debug("%s", traceback.format_exc())
+        return {"status": "error", "kind": "unexpected", "detail": str(exc)}
+
+
+def describe_update_setting(cfg: dict) -> str:
+    """--selftest 에 찍을 자동 업데이트 설정 한 줄."""
+    if not as_bool(cfg.get("auto_update"), True):
+        return "꺼짐 (config.json auto_update=false)"
+    try:
+        minutes = int(cfg.get("update_check_minutes") if cfg.get("update_check_minutes") is not None else UPDATE_CHECK_MINUTES_DEFAULT)
+    except (TypeError, ValueError):
+        minutes = UPDATE_CHECK_MINUTES_DEFAULT
+    token = "있음" if github_token(cfg) else "없음 (비공개 저장소면 확인 불가)"
+    every = f"{minutes}분마다 확인" if minutes > 0 else "매 회차 확인"
+    return f"켜짐 · {every} · 토큰 {token} · {update_api_url(cfg)}"
+
+
+def describe_update_status(result: dict) -> str:
+    """--check-update · --update-now 출력용 한 줄 설명."""
+    status = str(result.get("status") or "")
+    detail = str(result.get("detail") or "")
+    asset = result.get("asset") or {}
+    extra = ""
+    if asset:
+        digest = parse_digest(asset.get("digest"))
+        extra = f" · 릴리스 파일 {format_size(asset.get('size'))}"
+        if digest:
+            extra += f" · sha256 {digest[:12]}…"
+    words = {
+        "up-to-date": "최신입니다",
+        "available": "새 버전이 있습니다(내려받지 않음)",
+        "updated": "새 버전으로 교체를 시작합니다",
+        "skipped": "건너뜀",
+        "disabled": "자동 업데이트가 꺼져 있습니다",
+        "throttled": "확인 간격이 되지 않아 건너뜀",
+        "error": "확인하지 못했습니다",
+    }
+    label = words.get(status, status)
+    return f"{label} — {detail}{extra}" if detail else f"{label}{extra}"
+
+
+# --------------------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------------------
 def next_run_text(minutes: float) -> str:
@@ -1427,6 +1989,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--list-windows", action="store_true", help="열려 있는 카카오톡 창 제목 보기")
     parser.add_argument("--selftest", action="store_true", help="설치 환경 점검")
     parser.add_argument("--test-worker", action="store_true", help="Worker 연결 점검")
+    parser.add_argument("--check-update", action="store_true", help="새 버전이 있는지만 확인(내려받지 않음)")
+    parser.add_argument("--update-now", action="store_true", help="지금 확인하고 새 버전이 있으면 바로 교체·재시작")
     parser.add_argument("--config", default="", help="다른 설정 파일 경로")
     parser.add_argument("--verbose", action="store_true", help="자세한 로그")
     args = parser.parse_args(argv)
@@ -1448,6 +2012,28 @@ def main(argv: Optional[list] = None) -> int:
             return 2
         return test_worker(cfg)
 
+    # 자동 업데이트 확인·교체 (설정이 없으면 확인할 것이 없다)
+    if args.check_update or args.update_now:
+        if not cfg:
+            print("설정 파일이 없습니다. 먼저 실행해 설정을 만들어 주세요.")
+            return 2
+        print(f"{APP_NAME} v{VERSION} — 자동 업데이트 확인")
+        print(f"  실행 파일 : {sys.executable} ({'exe' if is_frozen() else '스크립트'})")
+        print(f"  배포 주소 : {update_api_url(cfg)}")
+        print(f"  설정      : {describe_update_setting(cfg)}")
+        result = check_for_update(
+            cfg,
+            allow_apply=bool(args.update_now),
+            restart_args=list(argv or []),
+            work_dir=data_dir(),
+            require_frozen=bool(args.update_now),
+        )
+        print(f"  결과      : {describe_update_status(result)}")
+        if result.get("status") == "updated":
+            print("  몇 초 뒤 새 실행 파일로 다시 시작합니다. 이 창은 닫아도 됩니다.")
+            return 0
+        return 0 if result.get("status") in ("up-to-date", "available", "skipped", "disabled") else 1
+
     if args.setup or cfg is None:
         try:
             cfg = interactive_setup(cfg)
@@ -1465,14 +2051,38 @@ def main(argv: Optional[list] = None) -> int:
 
     state = load_state(cfg)
     interval = max(1, int(cfg.get("interval_minutes") or 10))
+    restart_args = list(argv or [])
 
     log.info("=" * 60)
     log.info("%s v%s 시작 — 주기 %d분, 수집 범위 %s", APP_NAME, VERSION, interval, describe_room_mode(cfg.get("room_title_keyword")))
     log.info("Worker: %s", normalize_worker_url(cfg.get("worker_url") or ""))
     log.info("로그 파일: %s", data_dir() / "collector.log")
+    log.info("자동 업데이트: %s", describe_update_setting(cfg) if is_frozen() else "건너뜀 (스크립트로 실행 중)")
     log.info("=" * 60)
 
+    # 지난 업데이트가 남긴 파일(.new·.exe.old·bat) 정리 — exe 폴더와 설정 폴더 둘 다
+    for folder in dict.fromkeys([data_dir(), app_dir()]):
+        try:
+            cleanup_leftover_files(folder)
+        except Exception as exc:  # noqa: BLE001  (정리 실패로 수집을 막지 않는다)
+            log.debug("남은 파일 정리 실패(%s): %s", folder, exc)
+
+    def update_gate():
+        """필요하면 업데이트를 확인·적용한다. 적용했으면 True(이 프로세스는 끝낸다)."""
+        result = maybe_auto_update(cfg, restart_args=restart_args, work_dir=data_dir())
+        if result.get("status") == "updated":
+            log.info("업데이트가 준비되어 이 창을 닫습니다. 몇 초 뒤 새 버전이 새 창으로 열립니다.")
+            return True
+        if result.get("status") == "error" and result.get("kind") == "auth":
+            log.info(
+                "자동 업데이트는 github_token 을 넣어야 확인됩니다 — "
+                "GitHub → Settings → Developer settings → Fine-grained tokens → Contents: Read-only"
+            )
+        return False
+
     if args.once:
+        if update_gate():
+            return 0
         try:
             run_once(cfg, state)
             return 0
@@ -1481,6 +2091,8 @@ def main(argv: Optional[list] = None) -> int:
             return 1
 
     while True:
+        if update_gate():
+            return 0
         try:
             run_once(cfg, state)
         except KeyboardInterrupt:

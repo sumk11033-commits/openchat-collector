@@ -1,6 +1,10 @@
 # 비밀·개인 설정 (절대 올리지 마세요)
 config.json
 pc-agent/config.json
+config.json.old
+config.json.new
+update.log
+pc-agent/update.log
 state.json
 pc-agent/state.json
 exports/

@@ -304,6 +304,42 @@ finally:
     C.pywinauto_set_focus = original_pywinauto
     restore()
 
+# ---- 10회차: 자동 업데이트(v1.2.0) — 검증을 별도 파일(test_pc_agent_update.py)에서 그대로 불러 함께 돌린다
+#      (CI 워크플로는 이 파일만 실행하므로, 자동 업데이트 핵심 검증도 여기서 반드시 돌아야 한다)
+import importlib.util  # noqa: E402
+
+_update_path = Path(__file__).resolve().parent / "test_pc_agent_update.py"
+_spec = importlib.util.spec_from_file_location("test_pc_agent_update", str(_update_path))
+_update_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_update_mod)
+update_results = _update_mod.run_checks()
+results.extend(update_results)
+check("자동 업데이트 검증 항목이 함께 돌았음(60개 이상)", len(update_results) >= 60, len(update_results))
+
+# ---- 11회차: 업데이트 확인이 실패해도 수집은 그대로 진행된다(무중단)
+sys.modules["requests"] = fake_requests
+fake_requests.post = fake_post  # 8회차에서 끊어 둔 전송을 되돌린다
+calls.clear()
+C.maybe_auto_update = lambda *a, **k: {"status": "error", "kind": "network", "detail": "확인 실패(가짜)"}
+try:
+    with tempfile.TemporaryDirectory() as tmp3_name:
+        tmp3 = Path(tmp3_name)
+        cfg3 = dict(cfg)
+        cfg3.update(
+            {
+                "export_dir": str(tmp3 / "exports"),
+                "state_file": str(tmp3 / "state.json"),
+                "_export_file": str(tmp3 / "chat.txt"),
+                "room_name": "",
+                "max_lines_per_run": 5000,
+            }
+        )
+        exported["lines"] = ["A", "B", "업데이트 실패 뒤 새 줄"]
+        sent = C.run_once(cfg3, {"version": 1, "rooms": {}})
+    check("업데이트 확인 실패 뒤에도 수집 계속", sent == 3 and calls and calls[-1]["lines"][-1] == "업데이트 실패 뒤 새 줄", (sent, [c["lines"][-1] for c in calls]))
+except Exception as exc:  # noqa: BLE001
+    check("업데이트 확인 실패 뒤에도 수집 계속", False, repr(exc))
+
 ok = sum(1 for _, good, _ in results if good)
 for name, good, detail in results:
     print(("[PASS] " if good else "[FAIL] ") + name)

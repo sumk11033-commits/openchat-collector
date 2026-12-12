@@ -235,7 +235,7 @@ def test_validate_config_accepts_blank_keyword(tmp_path):
 # --setup 안내 문구
 # --------------------------------------------------------------------------------------
 def test_setup_prompts_mention_multiple_rooms_and_blank(monkeypatch, tmp_path):
-    answers = iter(["https://x.workers.dev/", "tok", "", "", "10", "./exports"])
+    answers = iter(["https://x.workers.dev/", "tok", "", "", "10", "./exports", ""])
     prompts = []
 
     def fake_input(prompt=""):
@@ -253,6 +253,7 @@ def test_setup_prompts_mention_multiple_rooms_and_blank(monkeypatch, tmp_path):
     assert cfg["worker_url"] == "https://x.workers.dev"
     assert cfg["room_title_keyword"] == ""
     assert cfg["room_name"] == ""
+    assert cfg["github_token"] == ""  # ⑦ 자동 업데이트 토큰은 비워도 된다
     saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert saved["room_title_keyword"] == ""
 

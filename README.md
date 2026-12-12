@@ -7,6 +7,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - PC: **Windows 전용** `OpenChatCollector.exe` — 카카오톡 PC 창을 조작합니다
 - 여러 방: `room_title_keyword` 에 쉼표로 여러 키워드를 적거나 비워 두면 **열린 오픈채팅방을 순서대로 전부** 수집합니다 (v1.1.0)
 - 포커스 보강: 오래 대기한 뒤에도 카카오톡 창을 앞으로 꺼낼 수 있게 **Alt 키로 Windows 포커스 잠금을 풀고**, 그래도 안 되면 pywinauto 로 한 번 더 시도합니다 (v1.1.1)
+- 자동 업데이트: exe 가 시작할 때와 수집 회차마다(기본 30분에 한 번) **새 버전을 확인해 스스로 교체·재시작**합니다 (v1.2.0)
 - 중복 방지: 같은 줄은 몇 번을 다시 보내도 한 번만 저장됩니다
 
 ```
@@ -52,6 +53,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
    ④ 서버에 기록할 방 이름  : (엔터)   ← 비우면 방마다 창 제목 그대로 (다중 방은 엔터)
    ⑤ 수집 주기(분)          : 10      ← 엔터
    ⑥ 대화를 저장할 폴더     : ./exports ← 엔터
+   ⑦ GitHub 토큰           : (엔터)   ← 자동 업데이트용. 아래 '자동 업데이트' 참고
    ```
 
    > ③번은 **카카오톡 채팅 창 제목에 들어 있는 글자**입니다. 창 제목이 `서충주 신도시 대화방` 이면 `서충주` 만 넣어도 됩니다.
@@ -61,7 +63,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 4. 실행되면 `collector.log` 에 진행 상황이 쌓이고, 화면에는 이렇게 나옵니다.
 
    ```
-   2026-12-12 12:20:03  INFO    OpenChatCollector v1.1.1 시작 — 주기 10분, 수집 범위 '피클' + '뮤즈'
+   2026-12-12 12:20:03  INFO    OpenChatCollector v1.2.0 시작 — 주기 10분, 수집 범위 '피클' + '뮤즈'
    2026-12-12 12:20:03  INFO    이번 회차 수집 대상 2개 방: 피클 AI 수익화 연구방 → 뮤즈 AI 연구방
    2026-12-12 12:20:03  INFO    --- [1/2] 피클 AI 수익화 연구방
    2026-12-12 12:20:09  INFO    방 '피클 AI 수익화 연구방' (창: 피클 AI 수익화 연구방 (120)) 수집 시작
@@ -93,6 +95,32 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - **한 회차에 너무 많을 때**: 방마다 `max_lines_per_run`(기본 5000줄)까지만 보내고, 넘는 오래된 줄은 건너뜁니다(로그에 경고). 첫 수집 뒤에는 새 줄만 가므로 평소에는 걸리지 않습니다.
 - **업그레이드**: 예전(v1.0.x) `state.json` 은 방 키워드를 키로 썼는데, 새 버전이 처음 실행될 때 그 지점을 방 제목 키로 옮겨 와서 **처음부터 다시 보내지 않습니다**.
 
+### 자동 업데이트 (v1.2.0)
+
+`OpenChatCollector.exe` 는 새 버전이 올라오면 **스스로 내려받아 바꾸고 다시 시작**합니다. 파일을 다시 받아 덮어쓸 필요가 없습니다.
+
+- **언제 확인하나**: 시작할 때 1회, 그리고 수집 회차를 시작하기 전마다(기본 **30분에 1번**, `update_check_minutes` 로 조절. `0` 이면 회차마다).
+- **어떻게 비교하나**: 지금 실행 중인 exe 의 **SHA-256** 과 GitHub `pc-latest` 릴리스의 `OpenChatCollector.exe` 자산 `digest`(`sha256:…`)를 비교합니다. **같으면 아무 것도 하지 않습니다**(불필요한 16MB 다운로드 없음).
+- **바뀌었을 때만**: `OpenChatCollector.exe.new` 로 내려받아 **크기와 sha256 을 다시 검증**한 뒤, `update_collector.bat` 을 띄워 **ping 대기 → `move /y` 로 덮어쓰기 → 새 exe 실행 → bat 자기 삭제** 순서로 교체합니다. 잠시 새 콘솔 창이 떴다가 닫히고, 새 버전 창이 다시 열립니다.
+- **조용히 실패**: 네트워크 끊김·시간 초과·403(속도 제한)·404(권한) 는 **경고 로그만** 남기고 수집을 그대로 계속합니다. 교체에 실패하면 `OpenChatCollector.exe.new` 가 남고 다음 확인 때 다시 시도하며, 결과는 `update.log` 에도 적힙니다.
+- **끄고 싶을 때**: `config.json` 에 `"auto_update": false`.
+
+> ⚠️ **이 저장소는 비공개**라, 릴리스 정보를 읽으려면 **토큰이 한 번 필요**합니다. 없으면 `collector.log` 에
+> `저장소가 비공개라 업데이트 정보를 읽지 못했습니다(404)` 만 남고 수집은 정상으로 돌아갑니다.
+>
+> 1. GitHub → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**
+> 2. **Repository access**: Only select repositories → `sumk11033-commits/openchat-collector`
+> 3. **Permissions → Repository permissions → Contents: Read-only** (그 외는 건드리지 않음)
+> 4. 만료일을 정해 만들고, 나온 토큰을 `config.json` 의 `"github_token"` 에 넣으세요. (`--setup` 으로 다시 만들 때 ⑦번에 붙여 넣어도 됩니다.)
+>
+> 토큰은 `config.json` 에만 두세요. `config.json` 은 `.gitignore` 에 있어 저장소에 올라가지 않습니다.
+> 환경변수 `OPENCHAT_GITHUB_TOKEN` 으로 넘겨도 됩니다(둘 다 있으면 `config.json` 이 우선).
+
+| 명령 | 하는 일 |
+|---|---|
+| `OpenChatCollector.exe --check-update` | 새 버전이 있는지만 확인 (내려받지 않음 · 토큰이 맞는지 확인할 때 좋음) |
+| `OpenChatCollector.exe --update-now` | 지금 확인해서 새 버전이 있으면 바로 교체·재시작 (`auto_update` 가 꺼져 있어도 실행) |
+
 ### PC를 켤 때 자동으로 시작하기 (선택)
 
 `Win + R` → `shell:startup` → 열린 폴더에 `OpenChatCollector.exe` **바로가기**를 넣어 두면 로그인할 때 자동으로 켜집니다.
@@ -107,6 +135,8 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 | `OpenChatCollector.exe --list-windows` | 지금 열려 있는 카카오톡 창 제목과 **수집 대상 방 목록** 보기 |
 | `OpenChatCollector.exe --selftest` | 설치 환경 점검 (카카오톡을 건드리지 않음) |
 | `OpenChatCollector.exe --test-worker` | Worker 연결·토큰 확인 |
+| `OpenChatCollector.exe --check-update` | 새 버전이 있는지만 확인 (내려받지 않음) |
+| `OpenChatCollector.exe --update-now` | 새 버전이 있으면 바로 교체·재시작 |
 | `OpenChatCollector.exe --setup` | 설정 다시 만들기 |
 | `OpenChatCollector.exe --verbose` | 자세한 로그로 실행 |
 
@@ -140,12 +170,16 @@ curl -H "Authorization: Bearer mysecret-9f3a7c21b88e" \
 | `토큰이 맞지 않습니다(401)` | `config.json` 의 `ingest_token` 과 GitHub Secrets 의 `INGEST_TOKEN` 이 다릅니다. Secrets 를 고쳤다면 **Deploy Worker** 를 다시 실행해 서버 쪽에도 반영해야 합니다. |
 | `파일이 갱신되지 않았습니다` | 저장 대화상자에서 저장이 취소된 경우입니다. `export_dir` 경로가 있는지, 파일이 다른 프로그램에 잠겨 있지 않은지 확인하세요. |
 | 화면이 잠겨 있어 건너뜁니다 | 정상 동작입니다. PC 를 쓰지 않을 때(잠금)는 카카오톡을 조작할 수 없습니다. |
+| `저장소가 비공개라 업데이트 정보를 읽지 못했습니다(404)` | 자동 업데이트용 `github_token` 이 없거나 만료되었습니다. 위 **자동 업데이트** 절차대로 Fine-grained 토큰(Contents: Read-only)을 만들어 `config.json` 에 넣으세요. 토큰이 없어도 수집은 그대로 됩니다. |
+| `업데이트 확인 실패(rate_limit)` | GitHub 요청 한도(403)입니다. 잠시 기다리면 다시 됩니다. 자주 나오면 `github_token` 을 넣으세요(한도가 훨씬 큽니다). |
+| `OpenChatCollector.exe.new` 가 계속 남아 있음 | exe 를 바꾸지 못한 경우입니다. 실행 중인 창을 모두 닫고 다시 실행하면 다시 시도합니다. 급하면 `.new` 파일을 `OpenChatCollector.exe` 로 직접 덮어쓰세요. `update.log` 에 시도 기록이 남습니다. |
 | 같은 말이 반복되면 한 번만 저장됨 | 중복 제거가 **방 이름 + 줄 내용** 으로 이루어지기 때문입니다. 완전히 똑같은 줄(예: `네`)이 여러 번 오면 첫 한 건만 저장됩니다. 시간 정보까지 들어간 줄이면 구분됩니다. |
 
 ## 알아 둘 점 (개인정보·한계)
 
 - 저장되는 것은 **텍스트 대화 내용**입니다. 사진·파일·이모티콘은 카카오톡 저장 파일에 글자로 남지 않습니다.
 - 오픈채팅에는 **다른 사람들의 대화와 닉네임**이 들어 있습니다. 이 저장소를 **비공개**로 유지하고, 토큰·`config.json`·`state.json`·`exports/` 는 절대 공유하지 마세요. (`.gitignore` 에 이미 들어 있습니다.)
+- 자동 업데이트용 `github_token` 은 **이 저장소의 릴리스 읽기(Contents: Read)만** 주는 Fine-grained 토큰을 쓰세요. 다른 저장소·쓰기 권한은 주지 않아도 됩니다. 토큰을 바꾸면 `config.json` 만 고치면 되고, 프로그램을 다시 받을 필요는 없습니다.
 - 지우고 싶을 때: Cloudflare D1 에서 `DELETE FROM messages WHERE room = '방이름';` 을 실행하거나, PC 의 `state.json`·`exports/` 를 지우면 됩니다.
 - 카카오톡 정책상 자동화 도구 사용이 제한될 수 있습니다. 본인 계정·본인이 속한 방에서만 쓰세요.
 
@@ -158,7 +192,7 @@ worker/                     Cloudflare Worker + D1
   wrangler.toml             Worker 설정 (database_id 는 배포 때 자동으로 채워짐)
   package.json              wrangler 설치용
 pc-agent/                   Windows PC 수집기
-  collector.py              본체 (pywinauto + Win32 API) — v1.1.1 다중 방 + 포커스 보강
+  collector.py              본체 (pywinauto + Win32 API) — v1.2.0 다중 방 + 포커스 보강 + 자동 업데이트
   config.example.json       설정 예시 → config.json 으로 복사해서 사용
   requirements.txt          pywinauto, requests, pyinstaller
 .github/workflows/
@@ -170,6 +204,7 @@ tests/
   test_pc_agent_flow.py     PC 에이전트 수집 흐름 테스트 (가짜 카톡·가짜 서버, 스크립트 실행)
   test_pc_agent_multiroom.py 다중 방·키워드 파싱·전체 방 선택·worker_url 정리 테스트 (pytest)
   test_pc_agent_focus.py    창 포커스(Alt 키 잠금 해제·pywinauto 폴백·잠금 안내) 테스트 (pytest)
+  test_pc_agent_update.py   자동 업데이트(자산 고르기·sha256 판단·검증·무중단·교체 배치) 검증
   test_legacy_scripts.py    위 스크립트 2개도 pytest 한 번에 같이 돌리는 래퍼
   conftest.py               pytest 설정 (위 스크립트는 하위 프로세스로 실행)
 ```
@@ -194,7 +229,7 @@ npx wrangler deploy
 # PC (Windows, Python 3.12)
 cd pc-agent
 pip install -r requirements.txt
-python collector.py --verbose          # 또는 --once / --selftest / --list-windows
+python collector.py --verbose          # 또는 --once / --selftest / --list-windows / --check-update
 ```
 
 exe 를 직접 만들려면 (Windows 에서):
