@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.0
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.1
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -376,6 +376,9 @@ if IS_WINDOWS:
     user32.SetForegroundWindow.restype = wintypes.BOOL
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
     user32.BringWindowToTop.restype = wintypes.BOOL
+    # SwitchToThisWindow(HWND hwnd, BOOL fUnknown) — SetForegroundWindow 가 막힐 때의 보조 수단
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.SwitchToThisWindow.restype = None
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     user32.ShowWindow.restype = wintypes.BOOL
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
@@ -683,8 +686,66 @@ def tap_alt_key() -> bool:
         return False
 
 
+def release_alt_menu() -> bool:
+    """Alt 로 켜진 메뉴 모드를 한 번 더 눌러(누름·뗌) 되돌린다.
+
+    포커스 잠금을 풀려고 Alt 를 눌렀다 떼면 그 창의 메뉴 모드가 켜질 수 있다.
+    같은 방법으로 한 번 더 누르면 메뉴 모드가 꺼지고, 마지막 입력도 계속 우리 프로세스라
+    SetForegroundWindow 는 그대로 허용된다.
+    """
+    return tap_alt_key()
+
+
+def switch_to_window(hwnd: int) -> bool:
+    """SwitchToThisWindow(hwnd, True) — SetForegroundWindow 가 막힐 때의 보조 수단.
+
+    창의 최상위 핸들(hwnd)을 직접 지정하므로, 프로세스의 다른 최상위 창이 아니라
+    수집할 방 창이 앞으로 올라온다.
+    """
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        user32.SwitchToThisWindow(hwnd, True)
+        return True
+    except Exception as exc:  # noqa: BLE001  (아주 오래된 Windows·가짜 API 대비)
+        log.debug("SwitchToThisWindow 실패(0x%x): %s", hwnd, exc)
+        return False
+
+
+def bring_to_front(hwnd: int, settle: float = 0.0) -> bool:
+    """대상 창의 스레드에 붙어 BringWindowToTop + SetForegroundWindow 를 한 번 시도한다."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    foreground = user32.GetForegroundWindow()
+    current_tid = kernel32.GetCurrentThreadId()
+    attached = []
+    try:
+        for target in (foreground, hwnd):
+            tid = user32.GetWindowThreadProcessId(target, None) if target else 0
+            if tid and tid != current_tid:
+                if user32.AttachThreadInput(current_tid, tid, True):
+                    attached.append(tid)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창을 앞으로 올리지 못했습니다(0x%x): %s", hwnd, exc)
+    finally:
+        for tid in attached:
+            try:
+                user32.AttachThreadInput(current_tid, tid, False)
+            except Exception:  # noqa: BLE001
+                pass
+    if settle:
+        time.sleep(settle)
+    return is_foreground_window(hwnd)
+
+
 def pywinauto_set_focus(hwnd: int) -> bool:
-    """폴백: pywinauto 로 창을 직접 잡아 포커스를 준다(focus_window 가 1회만 부른다)."""
+    """폴백: pywinauto 로 대상 창(hwnd)을 직접 잡아 포커스를 준다(focus_window 가 1회만 부른다).
+
+    `app.top_window()` 는 프로세스의 다른 최상위 창(제목 없는 EVA_Window_Dblclk 같은 창)을
+    잡아 엉뚱한 창에 포커스를 준다. 반드시 `app.window(handle=hwnd)` 로 그 창을 지정한다.
+    """
     if not IS_WINDOWS or not hwnd:
         return False
     try:
@@ -693,7 +754,7 @@ def pywinauto_set_focus(hwnd: int) -> bool:
         except Exception:  # noqa: BLE001
             from pywinauto.application import Application  # noqa: WPS433
         app = Application(backend="win32").connect(handle=hwnd)
-        app.top_window().set_focus()
+        app.window(handle=hwnd).set_focus()
         return True
     except Exception as exc:  # noqa: BLE001
         log.debug("pywinauto set_focus 폴백 실패: %s", exc)
@@ -704,6 +765,10 @@ def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
     """창을 앞으로 꺼내 포커스를 준다. 안 되면 몇 번 다시 시도하고, 마지막에 pywinauto 로 1회 더."""
     if not IS_WINDOWS:
         return False
+    if is_foreground_window(hwnd):
+        # 이미 이 창이 포커스를 잡고 있으면 키 입력·창 전환을 하지 않는다.
+        log.debug("이미 포커스를 잡고 있는 창입니다(0x%x) — 그대로 씁니다.", hwnd)
+        return True
     for attempt in range(1, attempts + 1):
         if _focus_once(hwnd, settle):
             return True
@@ -720,34 +785,49 @@ def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
 
 
 def _focus_once(hwnd: int, settle: float = 0.6) -> bool:
-    """창을 한 번 앞으로 꺼내 본다: 복원 → Alt 키로 포커스 잠금 해제 → 스레드 붙여 SetForegroundWindow."""
+    """창을 한 번 앞으로 꺼내 본다.
+
+    1) 이미 이 창이 포커스를 잡고 있으면 아무 키도 누르지 않고 바로 성공
+    2) 최소화면 SW_RESTORE, 아니면 SW_SHOW 로 보이게
+    3) 스레드를 붙여 BringWindowToTop + SetForegroundWindow (키 입력 없이)
+    4) 안 되면 SwitchToThisWindow(hwnd, True)
+    5) 그래도 안 되면 그때만 Alt 키로 포커스 잠금(ForegroundLockTimeout)을 풀고 3~4를 다시
+       (Alt 로 켜진 메뉴 모드는 한 번 더 눌러 되돌린다)
+    """
     if not IS_WINDOWS or not hwnd:
         return False
+    if is_foreground_window(hwnd):
+        log.debug("이미 포커스를 잡고 있는 창입니다(0x%x) — 키 입력 없이 넘어갑니다.", hwnd)
+        return True
     try:
         # 1) 최소화면 되살리고, 아니면 보이기만 한다.
         user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
     except Exception as exc:  # noqa: BLE001
         log.debug("ShowWindow 실패: %s", exc)
     time.sleep(0.25)
+    if is_foreground_window(hwnd):
+        return True
 
-    # 2) Alt 키를 눌렀다 떼 포커스 잠금을 풀고, 스레드를 붙여 창을 맨 앞으로.
-    tap_alt_key()
+    # 2) 키 입력 없이: 스레드를 붙여 BringWindowToTop + SetForegroundWindow
+    if bring_to_front(hwnd, settle):
+        return True
 
-    foreground = user32.GetForegroundWindow()
-    current_tid = kernel32.GetCurrentThreadId()
-    attached = []
-    for target in (foreground, hwnd):
-        tid = user32.GetWindowThreadProcessId(target, None) if target else 0
-        if tid and tid != current_tid:
-            if user32.AttachThreadInput(current_tid, tid, True):
-                attached.append(tid)
-    try:
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-    finally:
-        for tid in attached:
-            user32.AttachThreadInput(current_tid, tid, False)
-    time.sleep(settle)
+    # 3) SwitchToThisWindow — SetForegroundWindow 가 막혔을 때 창 핸들로 직접 올린다.
+    switch_to_window(hwnd)
+    if settle:
+        time.sleep(settle)
+    if is_foreground_window(hwnd):
+        return True
+
+    # 4) 1차 SetForegroundWindow 가 안 먹혔을 때만 Alt 키로 포커스 잠금을 푼다.
+    if not tap_alt_key():
+        return False
+    release_alt_menu()  # Alt 로 켜진 메뉴 모드가 남지 않게 되돌린다.
+    if bring_to_front(hwnd, settle):
+        return True
+    switch_to_window(hwnd)
+    if settle:
+        time.sleep(settle)
     return is_foreground_window(hwnd)
 
 
@@ -767,7 +847,11 @@ def describe_foreground_window() -> str:
         if (info.process or "").lower() == "lockapp.exe":
             return "화면이 잠겨 있습니다(LockApp)"
         title = (info.title or "").strip()
-        label = f"'{title}'" if title else f"클래스 {info.class_name}"
+        if title:
+            label = f"'{title}'"
+        else:
+            # 제목이 없으면 클래스명만으로는 어느 창인지 알기 어려우므로 핸들도 같이 보여 준다.
+            label = f"클래스 {info.class_name} (0x{int(info.hwnd or hwnd):x})"
         if info.process:
             label += f" [{info.process}]"
         return f"지금 포커스를 잡고 있는 창: {label}"

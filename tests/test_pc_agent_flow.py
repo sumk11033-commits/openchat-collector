@@ -177,15 +177,16 @@ with tempfile.TemporaryDirectory() as tmp:
     check("전송 실패 시 예외 발생·수집 지점 안 나감", failed and "line_count" not in failed_room, failed_room)
     check("전송 실패가 상태에 기록됨", "네트워크" in str(failed_room.get("last_error")), failed_room)
 
-# ---- 9회차: 창 포커스 보강(v1.1.1) — Alt 키로 잠금 해제, pywinauto 폴백, 잠금 안내
+# ---- 9회차: 창 포커스 보강(v1.2.1) — 대상 창(hwnd) 지정·SwitchToThisWindow·Alt 키는 실패했을 때만
 class FakeUser32:
-    """_focus_once 가 쓰는 함수만 흥내 내고 호출 순서를 남긴다."""
+    """_focus_once 가 쓰는 함수만 흉내 내고 호출 순서를 남긴다."""
 
-    def __init__(self, minimized=False, foreground=777, block_foreground=False):
+    def __init__(self, minimized=False, foreground=777, block_foreground=False, switch_works=False):
         self.calls = []
         self.minimized = minimized
         self.foreground = foreground
-        self.block_foreground = block_foreground
+        self.block_foreground = block_foreground  # True 면 SetForegroundWindow 가 무시된다(포커스 잠금)
+        self.switch_works = switch_works  # True 면 SwitchToThisWindow 가 창을 올린다
         self.title = "네이버 — Chrome"
         self.class_name = "Chrome_WidgetWin_1"
 
@@ -238,6 +239,12 @@ class FakeUser32:
             return True
         return False
 
+    def SwitchToThisWindow(self, hwnd, flag):  # noqa: N802
+        self.calls.append(("SwitchToThisWindow", hwnd, bool(flag)))
+        if self.switch_works:
+            self.foreground = hwnd
+        return None
+
     def keybd_event(self, vk, scan, flags, extra):  # noqa: N802
         self.calls.append(("keybd_event", vk, flags))
         return None
@@ -248,12 +255,12 @@ class FakeKernel32:
         return 7
 
 
-def with_fake_win32(minimized=False, foreground=777, block_foreground=False):
+def with_fake_win32(minimized=False, foreground=777, block_foreground=False, switch_works=False):
     """collector 모듈의 Win32·잠금 상태를 가짜로 바꾸고 되돌릴 함수를 준다."""
     saved = {name: getattr(C, name, None) for name in ("IS_WINDOWS", "user32", "kernel32", "is_session_locked", "process_name")}
     had = {name: hasattr(C, name) for name in saved}
     real_sleep = C.time.sleep
-    fake = FakeUser32(minimized=minimized, foreground=foreground, block_foreground=block_foreground)
+    fake = FakeUser32(minimized=minimized, foreground=foreground, block_foreground=block_foreground, switch_works=switch_works)
     C.IS_WINDOWS = True
     C.user32 = fake
     C.kernel32 = FakeKernel32()
@@ -272,23 +279,108 @@ def with_fake_win32(minimized=False, foreground=777, block_foreground=False):
     return fake, restore
 
 
+def install_fake_pywinauto(fake_user32):
+    """pywinauto.Application 을 가짜로 바꾼다. top_window() 는 부르면 바로 실패한다."""
+    created = {"window_handles": [], "connect_handles": [], "top_window_called": 0}
+
+    class FakeControl:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def set_focus(self):
+            fake_user32.foreground = self.handle
+            return self
+
+    class FakeApp:
+        def __init__(self, backend=None):
+            self.backend = backend
+
+        def connect(self, handle=None, **kwargs):
+            created["connect_handles"].append(handle)
+            return self
+
+        @property
+        def top_window(self):
+            # v1.2.0 버그: 프로세스의 다른 최상위 창(제목 없는 EVA_Window_Dblclk)을 잡았다.
+            created["top_window_called"] += 1
+            raise AssertionError("top_window() 는 엉뚱한 최상위 창을 잡는다 — window(handle=hwnd) 를 써야 한다")
+
+        def window(self, handle=None, **kwargs):
+            created["window_handles"].append(handle)
+            return FakeControl(handle)
+
+    saved = {name: sys.modules.get(name) for name in ("pywinauto", "pywinauto.application")}
+    had = {name: name in sys.modules for name in saved}
+    sys.modules["pywinauto"] = types.SimpleNamespace(Application=FakeApp)
+
+    def restore():
+        for name, value in saved.items():
+            if had[name]:
+                sys.modules[name] = value
+            else:
+                sys.modules.pop(name, None)
+
+    return created, restore
+
+
+# 9-1) 이미 이 창이 포커스를 잡고 있으면 아무 키도 누르지 않고 성공
+fake_u, restore = with_fake_win32(foreground=1234)
+try:
+    focused = C._focus_once(1234, settle=0)
+    check("포커스: 이미 잡혀 있으면 키 입력 없이 성공", focused is True and fake_u.calls == [], fake_u.calls)
+    check("포커스: 이미 잡혀 있으면 focus_window 도 그대로", C.focus_window(1234) is True and fake_u.calls == [], fake_u.calls)
+finally:
+    restore()
+
+# 9-2) 1차 SetForegroundWindow 가 되면 Alt 키를 누르지 않는다
 fake_u, restore = with_fake_win32(minimized=True)
 try:
     focused = C._focus_once(1234, settle=0)
     order = [call[0] for call in fake_u.calls]
-    alt = [i for i, name in enumerate(order) if name == "keybd_event"]
     check("포커스: 성공 판정", focused is True, fake_u.calls)
-    check("포커스: Alt 키 누름·뗌", [fake_u.calls[i][1:] for i in alt] == [(C.VK_MENU, 0), (C.VK_MENU, C.KEYEVENTF_KEYUP)], fake_u.calls)
-    check("포커스: Alt 키가 SetForegroundWindow 보다 먼저", alt and max(alt) < order.index("SetForegroundWindow"), fake_u.calls)
+    check("포커스: 1차가 되면 Alt 키를 누르지 않음", "keybd_event" not in order, fake_u.calls)
     check("포커스: 최소화면 SW_RESTORE", ("ShowWindow", C.SW_RESTORE) in fake_u.calls, fake_u.calls)
-    check("포커스: 붙인 스레드는 모두 떼어 냄", [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and c[2]] == [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and not c[2]] and any(c[0] == "AttachThreadInput" for c in fake_u.calls), fake_u.calls)
+    check("포커스: BringWindowToTop 뒤 SetForegroundWindow", order.index("BringWindowToTop") < order.index("SetForegroundWindow"), fake_u.calls)
+    check(
+        "포커스: 붙인 스레드는 모두 떼어 냄",
+        [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and c[2]] == [c[1] for c in fake_u.calls if c[0] == "AttachThreadInput" and not c[2]]
+        and any(c[0] == "AttachThreadInput" for c in fake_u.calls),
+        fake_u.calls,
+    )
     message = C.focus_failure_message(1234)
     check("포커스 안내: 잠금·절전 안내 포함", "PC 화면 잠금이나 절전 상태가 켜져 있으면 해제해 주세요" in message, message)
     check("포커스 안내: 포커스 잡은 창 이름", "네이버 — Chrome" in message, message)
 finally:
     restore()
 
+# 9-3) SetForegroundWindow 가 막히면 SwitchToThisWindow(hwnd, True) 로 창 핸들을 직접 올린다
+fake_u, restore = with_fake_win32(block_foreground=True, switch_works=True)
+try:
+    focused = C._focus_once(1234, settle=0)
+    order = [call[0] for call in fake_u.calls]
+    check("포커스: SwitchToThisWindow(hwnd, True) 사용", ("SwitchToThisWindow", 1234, True) in fake_u.calls, fake_u.calls)
+    check("포커스: SwitchToThisWindow 로 되면 Alt 없이 성공", focused is True and "keybd_event" not in order, fake_u.calls)
+finally:
+    restore()
+
+# 9-4) 둘 다 실패할 때만 Alt 키 — 두 번(잠금 해제 + 메뉴 모드 되돌리기)
 fake_u, restore = with_fake_win32(block_foreground=True)
+try:
+    focused = C._focus_once(1234, settle=0)
+    order = [call[0] for call in fake_u.calls]
+    alt = [i for i, name in enumerate(order) if name == "keybd_event"]
+    check("포커스: Alt 키는 1차 SetForegroundWindow 실패 뒤에만", focused is False and bool(alt) and min(alt) > order.index("SetForegroundWindow"), fake_u.calls)
+    check(
+        "포커스: Alt 누름·뗌을 두 번(메뉴 모드가 남지 않게)",
+        [fake_u.calls[i][1:] for i in alt] == [(C.VK_MENU, 0), (C.VK_MENU, C.KEYEVENTF_KEYUP), (C.VK_MENU, 0), (C.VK_MENU, C.KEYEVENTF_KEYUP)],
+        fake_u.calls,
+    )
+finally:
+    restore()
+
+# 9-5) pywinauto 폴백은 반드시 app.window(handle=hwnd) — 제목 없는 EVA_Window_Dblclk 를 잡지 않는다
+fake_u, restore = with_fake_win32(block_foreground=True)
+created, undo_pywinauto = install_fake_pywinauto(fake_u)
 fallback = {"n": 0}
 original_pywinauto = C.pywinauto_set_focus
 try:
@@ -302,6 +394,26 @@ try:
     check("포커스: pywinauto 폴백은 1회만", fallback["n"] == 1, fallback)
 finally:
     C.pywinauto_set_focus = original_pywinauto
+    restore()
+
+fake_u, restore = with_fake_win32(block_foreground=True)
+created, undo_pywinauto = install_fake_pywinauto(fake_u)
+try:
+    check("포커스: pywinauto 폴백이 app.window(handle=hwnd) 사용", C.pywinauto_set_focus(1234) is True and created["window_handles"] == [1234], created)
+    check("포커스: pywinauto 폴백이 connect(handle=hwnd) 사용", created["connect_handles"] == [1234], created)
+    check("포커스: pywinauto 폴백이 top_window() 를 쓰지 않음", created["top_window_called"] == 0, created)
+    check("포커스: 폴백이 잡은 창은 대상 창(1234)", fake_u.foreground == 1234, fake_u.foreground)
+finally:
+    undo_pywinauto()
+    restore()
+
+fake_u, restore = with_fake_win32(foreground=0x2A3B)
+try:
+    fake_u.title = ""
+    fake_u.class_name = "EVA_Window_Dblclk"
+    message = C.focus_failure_message(1234)
+    check("포커스 안내: 제목 없는 창은 클래스와 hwnd 표시", "클래스 EVA_Window_Dblclk" in message and f"0x{0x2A3B:x}" in message, message)
+finally:
     restore()
 
 # ---- 10회차: 자동 업데이트(v1.2.0) — 검증을 별도 파일(test_pc_agent_update.py)에서 그대로 불러 함께 돌린다

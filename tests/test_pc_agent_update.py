@@ -250,7 +250,7 @@ def run_checks() -> list:
     saved_last_check = C._last_update_check
 
     # ---------------------------------------------------------------- 기본 값·해시
-    check("버전 1.2.0", C.VERSION == "1.2.0", C.VERSION)
+    check("버전 1.2.1", C.VERSION == "1.2.1", C.VERSION)
     check("digest 해석 sha256:…", C.parse_digest("sha256:" + "A" * 64) == "a" * 64)
     check("digest 해석 맨 hex", C.parse_digest("b" * 64) == "b" * 64)
     check("digest 해석 sha256=…", C.parse_digest("sha256=" + "c" * 64) == "c" * 64)

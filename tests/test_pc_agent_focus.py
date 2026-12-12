@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-v1.1.1 창 포커스 보강 검증 (pytest)
+v1.2.1 창 포커스 수정 검증 (pytest)
 
-30분 대기 뒤 수집할 때 `카카오톡 창을 앞으로 꺼내지 못했습니다` 로 모든 방이 실패하던 문제:
+사용자 PC(v1.2.0) 로그에서 6개 방 모두
+`카카오톡 창을 앞으로 꺼내지 못했습니다(지금 포커스를 잡고 있는 창: 클래스 EVA_Window_Dblclk [KakaoTalk.exe])`
+로 실패하던 문제:
 
-- 최소화면 SW_RESTORE, 아니면 SW_SHOW
-- SetForegroundWindow 전에 Alt 키를 눌렀다 떼 포커스 잠금(ForegroundLockTimeout) 해제
-- AttachThreadInput 으로 붙인 스레드는 반드시 떼어 낸다
-- 스레드 붙이기·BringWindowToTop·SetForegroundWindow 순서
-- 3회 실패하면 pywinauto set_focus 폴백을 1회만
-- 잠금(LockApp·입력 데스크톱)·다른 창이 포커스를 쥔 경우를 구분한 안내 문구
+- 이미 대상 창이 포커스를 잡고 있으면 아무 키도 누르지 않고 바로 성공
+- pywinauto 폴백은 `app.top_window()`(프로세스의 다른 최상위 창 = 제목 없는 EVA_Window_Dblclk)가 아니라
+  반드시 `app.window(handle=hwnd)` 로 대상 방 창을 잡는다
+- 대상 창의 스레드에 붙어 BringWindowToTop + SetForegroundWindow (키 입력 없이)
+- 안 되면 SwitchToThisWindow(hwnd, True) 로 창 핸들을 직접 올린다
+- Alt 키는 1차 SetForegroundWindow 가 안 먹혔을 때만, 메뉴 모드가 남지 않게 두 번 눌러 되돌린다
+- 제목이 빈 창은 클래스명과 함께 hwnd(0x...) 를 보여 준다
 """
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -28,11 +32,20 @@ import collector as C  # noqa: E402
 class FakeUser32:
     """_focus_once 가 쓰는 user32 함수만 흉내 낸다. 호출 순서를 calls 에 남긴다."""
 
-    def __init__(self, minimized=False, foreground=777, block_foreground=False, title="네이버 — Chrome", process="chrome.exe"):
+    def __init__(
+        self,
+        minimized=False,
+        foreground=777,
+        block_foreground=False,
+        switch_works=False,
+        title="네이버 — Chrome",
+        process="chrome.exe",
+    ):
         self.calls = []
         self.minimized = minimized
         self.foreground = foreground
         self.block_foreground = block_foreground  # True 면 SetForegroundWindow 가 무시된다(포커스 잠금)
+        self.switch_works = switch_works  # True 면 SwitchToThisWindow 가 창을 올린다
         self.title = title
         self.process = process
         self.class_name = "Chrome_WidgetWin_1"
@@ -91,6 +104,12 @@ class FakeUser32:
             return True
         return False
 
+    def SwitchToThisWindow(self, hwnd, flag):  # noqa: N802
+        self.calls.append(("SwitchToThisWindow", hwnd, bool(flag)))
+        if self.switch_works:
+            self.foreground = hwnd
+        return None
+
     def keybd_event(self, vk, scan, flags, extra):  # noqa: N802
         self.calls.append(("keybd_event", vk, flags))
         return None
@@ -130,21 +149,80 @@ def names(calls):
 
 
 # --------------------------------------------------------------------------------------
-# _focus_once
+# 가짜 pywinauto — app.window(handle=hwnd) 만 허용한다
 # --------------------------------------------------------------------------------------
-def test_version_is_1_2_0():
-    assert C.VERSION == "1.2.0"
+def install_fake_pywinauto(monkeypatch, fake_user32=None, fail=False):
+    """pywinauto.Application 을 가짜로 바꾼다. top_window() 는 부르면 바로 실패한다."""
+    created = {"window_handles": [], "connect_handles": [], "top_window_called": 0}
+
+    class FakeControl:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def set_focus(self):
+            if fail:
+                raise RuntimeError("set_focus 실패(가짜)")
+            if fake_user32 is not None:
+                fake_user32.foreground = self.handle
+            return self
+
+    class FakeApp:
+        def __init__(self, backend=None):
+            self.backend = backend
+            created["app"] = self
+
+        def connect(self, handle=None, **kwargs):
+            created["connect_handles"].append(handle)
+            return self
+
+        @property
+        def top_window(self):
+            # v1.2.0 버그: 프로세스의 다른 최상위 창(제목 없는 EVA_Window_Dblclk)을 잡았다.
+            created["top_window_called"] += 1
+            raise AssertionError("top_window() 를 쓰면 엉뚱한 최상위 창을 잡는다 — window(handle=hwnd) 를 써야 한다")
+
+        def window(self, handle=None, **kwargs):
+            created["window_handles"].append(handle)
+            return FakeControl(handle)
+
+    monkeypatch.setitem(sys.modules, "pywinauto", types.SimpleNamespace(Application=FakeApp))
+    return created
 
 
-def test_focus_once_taps_alt_before_foreground(win32):
+# --------------------------------------------------------------------------------------
+# 버전
+# --------------------------------------------------------------------------------------
+def test_version_is_1_2_1():
+    assert C.VERSION == "1.2.1"
+
+
+# --------------------------------------------------------------------------------------
+# 이미 포커스를 잡고 있는 경우 — 아무 키도 누르지 않는다
+# --------------------------------------------------------------------------------------
+def test_focus_once_returns_true_without_keys_when_already_foreground(win32):
+    win32.foreground = 1234
     assert C._focus_once(1234, settle=0) is True
-    order = names(win32.calls)
-    alt = [i for i, n in enumerate(order) if n == "keybd_event"]
-    setfg = order.index("SetForegroundWindow")
-    assert len(alt) == 2, win32.calls  # 누름 + 뗌
-    assert max(alt) < setfg, win32.calls
-    assert win32.calls[alt[0]] == ("keybd_event", C.VK_MENU, 0)  # Alt 누름
-    assert win32.calls[alt[1]] == ("keybd_event", C.VK_MENU, C.KEYEVENTF_KEYUP)  # Alt 뗌
+    assert win32.calls == [], win32.calls  # ShowWindow·Alt·SetForegroundWindow 모두 없음
+
+
+def test_focus_window_returns_true_when_already_foreground(win32, monkeypatch):
+    win32.foreground = 1234
+
+    def boom(hwnd):
+        raise AssertionError("이미 포커스를 잡았는데 pywinauto 폴백을 부르면 안 된다")
+
+    monkeypatch.setattr(C, "pywinauto_set_focus", boom)
+    assert C.focus_window(1234) is True
+    assert win32.calls == [], win32.calls
+
+
+# --------------------------------------------------------------------------------------
+# 1차 SetForegroundWindow 가 되면 Alt 키를 누르지 않는다
+# --------------------------------------------------------------------------------------
+def test_focus_once_does_not_tap_alt_when_setforeground_works(win32):
+    assert C._focus_once(1234, settle=0) is True
+    assert "keybd_event" not in names(win32.calls), win32.calls
+    assert ("SetForegroundWindow", 1234) in win32.calls, win32.calls
 
 
 def test_focus_once_order_attach_topthen_setforeground(win32):
@@ -179,8 +257,76 @@ def test_focus_once_detaches_every_attached_thread(win32):
     assert len(on) >= 2, attached  # 포그라운드 창 스레드 + 대상 창 스레드
 
 
+# --------------------------------------------------------------------------------------
+# SwitchToThisWindow — 대상 창 핸들로 직접 올린다
+# --------------------------------------------------------------------------------------
+def test_focus_once_uses_switch_to_this_window_with_target_handle(win32):
+    win32.block_foreground = True
+    win32.switch_works = False
+    assert C._focus_once(1234, settle=0) is False
+    assert ("SwitchToThisWindow", 1234, True) in win32.calls, win32.calls
+
+
+def test_focus_once_switch_to_this_window_success_without_keys(win32):
+    win32.block_foreground = True
+    win32.switch_works = True
+    assert C._focus_once(1234, settle=0) is True
+    assert win32.foreground == 1234
+    assert "keybd_event" not in names(win32.calls), win32.calls  # Alt 없이 끝났다
+
+
+# --------------------------------------------------------------------------------------
+# Alt 키는 1차 SetForegroundWindow 가 안 먹혔을 때만 + 메뉴 모드가 남지 않는다
+# --------------------------------------------------------------------------------------
+def test_focus_once_taps_alt_only_after_first_failure(win32):
+    win32.block_foreground = True
+    win32.switch_works = False
+    assert C._focus_once(1234, settle=0) is False
+    order = names(win32.calls)
+    alt = [i for i, n in enumerate(order) if n == "keybd_event"]
+    assert alt, win32.calls  # 1차가 실패했으니 Alt 를 쓴다
+    assert min(alt) > order.index("SetForegroundWindow"), win32.calls  # 첫 시도 뒤에만
+    # 누름·뗌을 두 번(포커스 잠금 해제 + 메뉴 모드 되돌리기) — 4번, 짝이 맞는다
+    assert len(alt) == 4, win32.calls
+    events = [win32.calls[i][1:] for i in alt]
+    assert events == [
+        (C.VK_MENU, 0),
+        (C.VK_MENU, C.KEYEVENTF_KEYUP),
+        (C.VK_MENU, 0),
+        (C.VK_MENU, C.KEYEVENTF_KEYUP),
+    ], events
+
+
+def test_focus_once_retries_after_alt(win32):
+    win32.block_foreground = True
+    win32.switch_works = False
+
+    # Alt 를 누른 뒤에만 SetForegroundWindow 가 먹히는 상황(포커스 잠금)
+    original = win32.SetForegroundWindow
+    state = {"alt_pressed": False}
+
+    def set_foreground(hwnd):
+        if state["alt_pressed"]:
+            win32.calls.append(("SetForegroundWindow", hwnd))
+            win32.foreground = hwnd
+            return True
+        return original(hwnd)
+
+    def keybd(vk, scan, flags, extra):
+        win32.calls.append(("keybd_event", vk, flags))
+        if flags == 0:
+            state["alt_pressed"] = True
+        return None
+
+    win32.SetForegroundWindow = set_foreground
+    win32.keybd_event = keybd
+    assert C._focus_once(1234, settle=0) is True
+    assert win32.foreground == 1234
+
+
 def test_focus_once_reports_failure_when_locked(win32):
     win32.block_foreground = True
+    win32.switch_works = False
     assert C._focus_once(1234, settle=0) is False
 
 
@@ -195,10 +341,39 @@ def test_tap_alt_key_false_on_non_windows(monkeypatch):
 
 
 # --------------------------------------------------------------------------------------
+# pywinauto 폴백 — app.window(handle=hwnd) 로 대상 창을 잡는다 (v1.2.0 버그 회귀 검증)
+# --------------------------------------------------------------------------------------
+def test_pywinauto_set_focus_uses_target_handle(win32, monkeypatch):
+    created = install_fake_pywinauto(monkeypatch, win32)
+    assert C.pywinauto_set_focus(1234) is True
+    assert created["window_handles"] == [1234], created
+    assert created["connect_handles"] == [1234], created
+    assert created["top_window_called"] == 0, created
+    assert win32.foreground == 1234
+
+
+def test_pywinauto_set_focus_never_calls_top_window(win32, monkeypatch):
+    created = install_fake_pywinauto(monkeypatch, win32)
+    C.pywinauto_set_focus(4321)
+    assert created["top_window_called"] == 0, created
+
+
+def test_pywinauto_set_focus_false_when_set_focus_fails(win32, monkeypatch):
+    install_fake_pywinauto(monkeypatch, win32, fail=True)
+    assert C.pywinauto_set_focus(1234) is False
+
+
+def test_pywinauto_set_focus_false_on_non_windows(monkeypatch):
+    monkeypatch.setattr(C, "IS_WINDOWS", False)
+    assert C.pywinauto_set_focus(1234) is False
+
+
+# --------------------------------------------------------------------------------------
 # focus_window — 재시도 + pywinauto 폴백 1회
 # --------------------------------------------------------------------------------------
 def test_focus_window_retries_three_times(win32):
     win32.block_foreground = True
+    win32.switch_works = False
     attempts = {"n": 0}
     original = C._focus_once
 
@@ -216,6 +391,7 @@ def test_focus_window_retries_three_times(win32):
 
 def test_focus_window_pywinauto_fallback_once(win32, monkeypatch):
     win32.block_foreground = True
+    win32.switch_works = False
     calls = {"n": 0}
 
     def fake_focus(hwnd):
@@ -228,6 +404,15 @@ def test_focus_window_pywinauto_fallback_once(win32, monkeypatch):
     assert calls["n"] == 1, calls
 
 
+def test_focus_window_pywinauto_fallback_focuses_target_not_app_top_window(win32, monkeypatch):
+    """v1.2.0 실제 실패 재현: EVA_Window_Dblclk(제목 없음)가 아니라 방 창(1234)이 앞으로 와야 한다."""
+    win32.block_foreground = True
+    win32.switch_works = False
+    install_fake_pywinauto(monkeypatch, win32)
+    assert C.focus_window(1234) is True
+    assert win32.foreground == 1234, win32.foreground
+
+
 def test_focus_window_not_tried_when_normal_focus_works(win32, monkeypatch):
     def boom(hwnd):
         raise AssertionError("이미 잡혔는데 폴백을 부르면 안 된다")
@@ -238,12 +423,13 @@ def test_focus_window_not_tried_when_normal_focus_works(win32, monkeypatch):
 
 def test_focus_window_skips_fallback_when_pywinauto_fails(win32, monkeypatch):
     win32.block_foreground = True
+    win32.switch_works = False
     monkeypatch.setattr(C, "pywinauto_set_focus", lambda hwnd: False)
     assert C.focus_window(1234) is False
 
 
 # --------------------------------------------------------------------------------------
-# 안내 문구 — 잠금 / 다른 창 구분
+# 안내 문구 — 잠금 / 다른 창 구분, 제목 없는 창은 hwnd 표시
 # --------------------------------------------------------------------------------------
 def test_failure_message_names_foreground_window(win32):
     win32.foreground = 777
@@ -254,6 +440,24 @@ def test_failure_message_names_foreground_window(win32):
     assert "chrome.exe" in message, message
     assert "PC 화면 잠금이나 절전 상태가 켜져 있으면 해제해 주세요" in message, message
     assert "이번 회차는 건너뜁니다" in message, message
+
+
+def test_failure_message_shows_class_and_handle_when_title_empty(win32):
+    """v1.2.0 실패 문구: `클래스 EVA_Window_Dblclk [KakaoTalk.exe]` — 핸들이 없어 어느 창인지 알 수 없었다."""
+    win32.foreground = 0x2A3B
+    win32.title = ""
+    win32.class_name = "EVA_Window_Dblclk"
+    message = C.focus_failure_message(1234)
+    assert "클래스 EVA_Window_Dblclk" in message, message
+    assert f"0x{0x2A3B:x}" in message, message
+
+
+def test_describe_foreground_window_keeps_title_when_present(win32):
+    win32.foreground = 777
+    win32.title = "네이버 — Chrome"
+    detail = C.describe_foreground_window()
+    assert "네이버 — Chrome" in detail, detail
+    assert f"0x{777:x}" not in detail, detail  # 제목이 있으면 핸들은 굳이 찍지 않는다
 
 
 def test_failure_message_mentions_locked_desktop(win32, monkeypatch):

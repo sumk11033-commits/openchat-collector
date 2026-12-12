@@ -6,7 +6,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - 서버: **Cloudflare Workers + D1** (무료 한도로 충분합니다)
 - PC: **Windows 전용** `OpenChatCollector.exe` — 카카오톡 PC 창을 조작합니다
 - 여러 방: `room_title_keyword` 에 쉼표로 여러 키워드를 적거나 비워 두면 **열린 오픈채팅방을 순서대로 전부** 수집합니다 (v1.1.0)
-- 포커스 보강: 오래 대기한 뒤에도 카카오톡 창을 앞으로 꺼낼 수 있게 **Alt 키로 Windows 포커스 잠금을 풀고**, 그래도 안 되면 pywinauto 로 한 번 더 시도합니다 (v1.1.1)
+- 포커스 보강: 오래 대기한 뒤에도 **수집할 방 창(hwnd)** 을 직접 앞으로 꺼냅니다 — 이미 포커스가 있으면 키 입력 없이 넘어가고, `BringWindowToTop`+`SetForegroundWindow` → `SwitchToThisWindow` → (그래도 안 되면) Alt 키로 Windows 포커스 잠금 해제 → pywinauto 폴백 순서입니다 (v1.2.1)
 - 자동 업데이트: exe 가 시작할 때와 수집 회차마다(기본 30분에 한 번) **새 버전을 확인해 스스로 교체·재시작**합니다 (v1.2.0)
 - 중복 방지: 같은 줄은 몇 번을 다시 보내도 한 번만 저장됩니다
 
@@ -165,7 +165,7 @@ curl -H "Authorization: Bearer mysecret-9f3a7c21b88e" \
 | 증상 | 원인과 해결 |
 |---|---|
 | `수집할 카카오톡 채팅방 창을 찾지 못했습니다` | 카카오톡이 꺼져 있거나 그 방 창이 닫혀 있습니다. 방 창을 열고 다시 실행하세요. 로그에 지금 열린 카카오톡 창 목록이 함께 찍힙니다. `--list-windows` 로 제목과 **수집 대상 방 목록**을 확인해 `room_title_keyword` 를 맞춰 주세요. 쉼표로 여러 개를 적었는데 하나만 나오면 오타·창 닫힘을 확인하세요. |
-| `카카오톡 창을 앞으로 꺼내지 못했습니다` | Windows 가 백그라운드 프로세스의 창 전환을 막은 경우입니다(ForegroundLockTimeout). v1.1.1 은 Alt 키로 잠금을 풀고 pywinauto 폴백까지 시도합니다. 그래도 나오면 **PC 화면 잠금·절전**을 해제하고, 로그에 찍힌 `지금 포커스를 잡고 있는 창`(예: 전체 화면 게임·원격 접속 창)을 닫아 주세요. |
+| `카카오톡 창을 앞으로 꺼내지 못했습니다` | Windows 가 백그라운드 프로세스의 창 전환을 막은 경우입니다(ForegroundLockTimeout). v1.2.1 은 ① 이미 포커스가 있으면 그대로 ② `SetForegroundWindow` ③ `SwitchToThisWindow(hwnd)` ④ Alt 키로 잠금 해제 뒤 ②③ 다시 ⑤ pywinauto(`app.window(handle=hwnd)`) 순서로 시도합니다. 그래도 나오면 **PC 화면 잠금·절전**을 해제하고, 로그에 찍힌 `지금 포커스를 잡고 있는 창`(제목이 없으면 `클래스 … (0x…)` 로 핸들까지 찍힙니다 — 예: `클래스 EVA_Window_Dblclk (0x…) [KakaoTalk.exe]`)을 닫아 주세요. |
 | `'대화 내용 저장' 대화상자가 뜨지 않았습니다` | ① 화면이 잠겨 있음 → 잠금 해제 ② 카카오톡 채팅 창이 아닌 다른 창에 포커스 ③ 카카오톡 버전에 따라 Ctrl+S 가 안 먹는 경우 → 방 창을 직접 한 번 열어 Ctrl+S 로 저장이 되는지 확인해 보세요. |
 | `토큰이 맞지 않습니다(401)` | `config.json` 의 `ingest_token` 과 GitHub Secrets 의 `INGEST_TOKEN` 이 다릅니다. Secrets 를 고쳤다면 **Deploy Worker** 를 다시 실행해 서버 쪽에도 반영해야 합니다. |
 | `파일이 갱신되지 않았습니다` | 저장 대화상자에서 저장이 취소된 경우입니다. `export_dir` 경로가 있는지, 파일이 다른 프로그램에 잠겨 있지 않은지 확인하세요. |
@@ -192,7 +192,7 @@ worker/                     Cloudflare Worker + D1
   wrangler.toml             Worker 설정 (database_id 는 배포 때 자동으로 채워짐)
   package.json              wrangler 설치용
 pc-agent/                   Windows PC 수집기
-  collector.py              본체 (pywinauto + Win32 API) — v1.2.0 다중 방 + 포커스 보강 + 자동 업데이트
+  collector.py              본체 (pywinauto + Win32 API) — v1.2.1 다중 방 + 포커스 수정 + 자동 업데이트
   config.example.json       설정 예시 → config.json 으로 복사해서 사용
   requirements.txt          pywinauto, requests, pyinstaller
 .github/workflows/
@@ -203,7 +203,7 @@ tests/
   test_pc_agent_logic.py    PC 에이전트 설정·상태·줄 비교 테스트 (스크립트 실행)
   test_pc_agent_flow.py     PC 에이전트 수집 흐름 테스트 (가짜 카톡·가짜 서버, 스크립트 실행)
   test_pc_agent_multiroom.py 다중 방·키워드 파싱·전체 방 선택·worker_url 정리 테스트 (pytest)
-  test_pc_agent_focus.py    창 포커스(Alt 키 잠금 해제·pywinauto 폴백·잠금 안내) 테스트 (pytest)
+  test_pc_agent_focus.py    창 포커스(대상 hwnd 지정·SwitchToThisWindow·Alt 키는 실패 시에만·pywinauto `window(handle=hwnd)`·잠금 안내) 테스트 (pytest)
   test_pc_agent_update.py   자동 업데이트(자산 고르기·sha256 판단·검증·무중단·교체 배치) 검증
   test_legacy_scripts.py    위 스크립트 2개도 pytest 한 번에 같이 돌리는 래퍼
   conftest.py               pytest 설정 (위 스크립트는 하위 프로세스로 실행)
