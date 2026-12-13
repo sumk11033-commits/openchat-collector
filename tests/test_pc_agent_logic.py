@@ -123,6 +123,52 @@ with tempfile.TemporaryDirectory() as tmp:
 # --- 줄 해시(64자 hex, 같은 줄 같은 값)
 check("line_hash 형식", len(C.line_hash("가")) == 64 and C.line_hash("가") == C.line_hash("가"))
 
+# --- v1.2.7: 한 회차 5,000줄 제한 해제 · config_version 2→3 1회 백필 (상세본: tests/test_pc_agent_backfill.py)
+check("기본 한도가 무제한(0)", C.DEFAULT_CONFIG["max_lines_per_run"] == 0, C.DEFAULT_CONFIG["max_lines_per_run"])
+check("설정 세대 3", C.CONFIG_VERSION == 3, C.CONFIG_VERSION)
+check("0 은 5000 으로 덮어쓰지 않는다", C.max_lines_setting(0) == 0 and C.max_lines_setting(5000) == 5000, (C.max_lines_setting(0), C.max_lines_setting(5000)))
+check("0 이하·잘못된 값은 무제한", C.max_lines_setting(-3) == 0 and C.max_lines_setting("abc") == 0, (C.max_lines_setting(-3), C.max_lines_setting("abc")))
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    legacy_path = tmp / "config.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "worker_url": "https://x.workers.dev",
+                "ingest_token": "tok",
+                "export_dir": str(tmp / "exports"),
+                "state_file": str(tmp / "state.json"),
+                "max_lines_per_run": 5000,
+                "config_version": 2,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp / "state.json").write_text(
+        json.dumps({"version": 1, "rooms": {"로켓그로스": {"room": "로켓그로스", "line_count": 22892, "last_hash": "a" * 64}}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    legacy = C.load_config(legacy_path)
+    check("옛 설정(5000·2) 승계 → 무제한·3", legacy["max_lines_per_run"] == 0 and legacy["config_version"] == 3, (legacy["max_lines_per_run"], legacy["config_version"]))
+    check("승계 시 1회 백필 표시", legacy.get(C.BACKFILL_PENDING_KEY) is True, legacy.get(C.BACKFILL_PENDING_KEY))
+    check("백필: 커서를 비움", C.apply_startup_migrations(legacy, legacy_path) is True)
+    after = json.loads((tmp / "state.json").read_text(encoding="utf-8"))
+    check("백필: state 커서 0·완료 세대 기록", after["rooms"]["로켓그로스"]["line_count"] == 0 and after[C.BACKFILL_STATE_KEY] == 3, after)
+    saved_cfg = json.loads(legacy_path.read_text(encoding="utf-8"))
+    check("백필: config.json 에 0·3 저장", saved_cfg["max_lines_per_run"] == 0 and saved_cfg["config_version"] == 3, (saved_cfg["max_lines_per_run"], saved_cfg["config_version"]))
+    check("백필: 내부 표시는 파일에 안 씀", C.BACKFILL_PENDING_KEY not in saved_cfg, list(saved_cfg)[-3:])
+    after["rooms"]["로켓그로스"]["line_count"] = 7
+    (tmp / "state.json").write_text(json.dumps(after, ensure_ascii=False), encoding="utf-8")
+    twice = C.load_config(legacy_path)
+    twice[C.BACKFILL_PENDING_KEY] = True
+    check("백필은 두 번 하지 않음", C.apply_startup_migrations(twice, legacy_path) is False and C.load_state(twice)["rooms"]["로켓그로스"]["line_count"] == 7)
+    chosen = tmp / "chosen.json"
+    chosen.write_text(json.dumps({"worker_url": "https://x.workers.dev", "ingest_token": "tok", "max_lines_per_run": 3000, "config_version": 2}, ensure_ascii=False), encoding="utf-8")
+    chosen_cfg = C.load_config(chosen)
+    check("직접 정한 한도(3000)는 그대로", chosen_cfg["max_lines_per_run"] == 3000 and not chosen_cfg.get(C.BACKFILL_PENDING_KEY), chosen_cfg["max_lines_per_run"])
+
 # --- --help 동작
 try:
     C.main(["--help"])

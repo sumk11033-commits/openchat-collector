@@ -1,11 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.6
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.7
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+5,000줄 제한 해제 · 과거 글 자동 백필 (v1.2.7)
+----------------------------------------------
+  · v1.2.6 이하엔 방마다 **한 회차에 5,000줄**까지만 보내고 넘는 오래된 줄을 버리는
+    기본 한도가 있었습니다(`max_lines_per_run: 5000`). 그래서 `로켓그로스 로켓배송 정보공유`
+    처럼 긴 방은 **오래된 17,892줄이 영영 올라가지 않았습니다.**
+  · 이제 기본이 **무제한(`0`)** 입니다 — 저장된 대화를 자르지 않고 전부 보냅니다.
+    `/ingest` 는 `chunk_size: 100`씩 나춰 보내므로 22,892줄도 100줄씩 순서대로 전송됩니다.
+  · 기존 PC 의 `config.json`(config_version 2)을 읽으면 5,000 한도를 **자동으로 0** 으로 올리고,
+    `state.json` 의 방별 커서를 **1회** 비뤄 다음 회차에 그 방의 대화를 처음부터 다시 보냅니다
+    (이미 있는 줄은 Worker 가 `skipped_existing` 으로 D1 에 쓰지 않습니다).
 
 '이미 있습니다 — 바꾸시겠습니까?' 확인 창 없애기 (v1.2.6)
 ----------------------------------------------------
@@ -132,7 +143,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.6"
+VERSION = "1.2.7"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -167,7 +178,9 @@ DEFAULT_CONFIG = {
     "idle_max_wait_seconds": 60,
     "export_dir": "./exports",
     "chunk_size": 100,
-    "max_lines_per_run": 5000,
+    #: 한 회차에 보낼 최대 줄 수. 0 이하이면 무제한 — 저장된 대화를 자르지 않고 전부 보낸다.
+    #: v1.2.7 부터 기본이 무제한(0)이다(옛 기본값 5000 은 오래된 줄을 건너뛰었다).
+    "max_lines_per_run": 0,
     "save_dialog_timeout_seconds": 25,
     "overwrite_confirm": True,
     "state_file": "./state.json",
@@ -178,14 +191,23 @@ DEFAULT_CONFIG = {
     "update_repo": "sumk11033-commits/openchat-collector",
     "github_token": "",
     "update_check_url": "",
-    #: 설정 파일 세대 — 옛 파일(v1.2.1 이하)의 확인 간격을 새 기본값으로 올리는 데 쓴다
-    "config_version": 2,
+    #: 설정 파일 세대 — 옛 파일의 기본값을 새 기본값으로 올리고, 한 번 백필하는 데 쓴다
+    "config_version": 3,
 }
 
-#: 이번 설정 세대(v1.2.2). 옛 config.json 에는 이 값이 없어 한 번 올려 준다.
-CONFIG_VERSION = 2
+#: 이번 설정 세대(v1.2.7). 옛 config.json 은 읽을 때 한 번 올려 준다.
+CONFIG_VERSION = 3
 #: v1.2.1 이하가 설정 파일에 적어 두던 확인 간격(분) — 새 기본값과 같으면 올린다
 LEGACY_UPDATE_CHECK_MINUTES = 30
+#: v1.2.6 이하가 한 회차 업로드 한도로 쓰던 값(줄). 이 값이 남아 있으면 무제한(0)으로 올린다.
+LEGACY_MAX_LINES_PER_RUN = 5000
+#: 무제한을 뜻하는 값 — 자르지 않고 저장된 대화 전체를 보낸다.
+MAX_LINES_UNLIMITED = 0
+#: 설정을 읽을 때만 쓰는 내부 표시(config.json 에는 쓰지 않는다).
+#: v1.2.7: 옛 세대 설정을 읽었다 → state.json 커서를 1회 비워 백필한다.
+BACKFILL_PENDING_KEY = "_backfill_pending"
+#: state.json 에 적어 두는 백필 완료 세대 — 두 번 다시 비우지 않게 한다.
+BACKFILL_STATE_KEY = "backfill_version"
 
 log = logging.getLogger("collector")
 
@@ -282,14 +304,17 @@ def load_config(path: Optional[Path] = None) -> Optional[dict]:
 
 
 def apply_config_migrations(cfg: dict, raw: Optional[dict] = None) -> dict:
-    """옛 config.json 을 새 기본값에 맞춰 올린다(v1.2.2).
+    """옛 config.json 을 새 기본값에 맞춰 올린다(v1.2.2 → v1.2.7).
 
-    v1.2.1 이하로 만든 config.json 에는 update_check_minutes: 30 이 적혀 있다.
-    그대로 두면 대기 중 1분마다 확인하는 새 기능이 30분에 한 번만 돌기 때문에,
-    config_version 이 없는 옛 파일이면서 값이 옛 기본값(30) 그대로일 때만 1분으로 올린다.
-    (그 밖의 값은 사용자가 고른 것으로 보고 건드리지 않는다.)
+    - v1.2.1 이하 config.json 에는 update_check_minutes: 30 이 적혀 있다.
+      그대로 두면 대기 중 1분마다 확인하는 새 기능이 30분에 한 번만 돌기 때문에,
+      config_version 이 없는 옛 파일이면서 값이 옛 기본값(30) 그대로일 때만 1분으로 올린다.
+      (그 밖의 값은 사용자가 고른 것으로 보고 건드리지 않는다.)
+    - v1.2.7: 옛 세대(config_version < 3) 파일에 남아 있는 5,000줄 한도를 무제한(0)으로 올리고,
+      이 PC 의 state.json 커서를 1회 비워 제한 때문에 건너뛴 옛 글까지 다시 올리게 표시한다.
     """
     raw = raw if isinstance(raw, dict) else {}
+    version = parse_config_version(raw.get("config_version"))
     if not raw.get("config_version"):
         try:
             minutes = int(cfg.get("update_check_minutes"))
@@ -302,14 +327,55 @@ def apply_config_migrations(cfg: dict, raw: Optional[dict] = None) -> dict:
                 LEGACY_UPDATE_CHECK_MINUTES,
                 UPDATE_CHECK_MINUTES_DEFAULT,
             )
+    if version < CONFIG_VERSION:
+        limit = max_lines_setting(cfg.get("max_lines_per_run"))
+        if limit == LEGACY_MAX_LINES_PER_RUN:
+            cfg["max_lines_per_run"] = MAX_LINES_UNLIMITED
+            log.info(
+                "config.json 의 max_lines_per_run 을 %d줄 → 무제한(0)으로 올렸습니다(v1.2.7: 5,000줄 제한 해제).",
+                LEGACY_MAX_LINES_PER_RUN,
+            )
+        if limit == MAX_LINES_UNLIMITED or limit == LEGACY_MAX_LINES_PER_RUN:
+            # 한도에 걸려 건너뛴 옛 글을 다시 올리도록 이번 한 번만 커서를 비운다.
+            cfg[BACKFILL_PENDING_KEY] = True
     cfg["config_version"] = CONFIG_VERSION
     return cfg
+
+
+def parse_config_version(value) -> int:
+    """config_version 을 숫자로 읽는다. 없거나 엉뚱하면 0(가장 옛 세대)."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def max_lines_setting(value) -> int:
+    """max_lines_per_run 을 '실제로 자를 줄 수'로 읽는다. 0 이하·빈 값·잘못된 값은 0(무제한).
+
+    v1.2.6 까지는 `int(cfg.get("max_lines_per_run") or 5000)` 이라 0 을 넣어도 5000 으로
+    덮어썼다. v1.2.7 부터는 0 을 '무제한'으로 그대로 받는다.
+    """
+    if isinstance(value, bool) or value is None:
+        return MAX_LINES_UNLIMITED
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return MAX_LINES_UNLIMITED
+    return number if number > 0 else MAX_LINES_UNLIMITED
+
+
+def public_config(cfg: dict) -> dict:
+    """config.json 에 쓰지 않는 내부 표시(_로 시작하는 키)를 뺀 설정."""
+    return {k: v for k, v in cfg.items() if not str(k).startswith("_")}
 
 
 def save_config(cfg: dict, path: Optional[Path] = None) -> Path:
     path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(public_config(cfg), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 
@@ -457,6 +523,53 @@ def save_state(cfg: dict, state: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def reset_room_cursors(state: dict) -> int:
+    """모든 방의 '마지막 지점'(line_count·last_hash)을 지운다. 지운 방 수를 돌려준다.
+
+    지점이 없으면 pick_new_lines 가 그 방의 저장된 대화 전체를 '첫 수집'으로 본다.
+    이미 서버에 있는 줄은 Worker v1.1.0 이 skipped_existing 으로 걸러 D1 쓰기를 하지 않는다.
+    """
+    rooms = state.get("rooms")
+    if not isinstance(rooms, dict):
+        return 0
+    touched = 0
+    for entry in rooms.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("line_count") or entry.get("last_hash"):
+            entry["line_count"] = 0
+            entry["last_hash"] = ""
+            touched += 1
+    return touched
+
+
+def apply_startup_migrations(cfg: dict, path: Optional[Path] = None) -> bool:
+    """v1.2.7 1회 백필 — 5,000줄 제한으로 건너뛴 옛 글까지 자동으로 다시 올린다.
+
+    옛 세대(config_version < 3) config.json 을 읽었다는 표시가 있으면
+    state.json 의 방별 커서를 한 번만 비우고, config.json 을 새 세대(3)로 저장한다.
+    state.json 에 backfill_version 이 이미 적혀 있으면 다시 비우지 않는다(중복 백필 방지).
+    돌려주는 값: 이번에 커서를 비웠으면 True.
+    """
+    if not cfg.get(BACKFILL_PENDING_KEY):
+        return False
+    state = load_state(cfg)
+    if parse_config_version(state.get(BACKFILL_STATE_KEY)) >= CONFIG_VERSION:
+        cfg.pop(BACKFILL_PENDING_KEY, None)
+        return False
+    rooms = reset_room_cursors(state)
+    state[BACKFILL_STATE_KEY] = CONFIG_VERSION
+    save_state(cfg, state)
+    save_config(cfg, path)
+    cfg.pop(BACKFILL_PENDING_KEY, None)
+    log.info(
+        "v1.2.7: 5,000줄 제한을 없앴습니다 — 방 %d곳의 수집 지점을 비워 다음 회차에 저장된 대화를 "
+        "처음부터 다시 보냅니다(서버가 이미 있는 줄은 건너뜁니다).",
+        rooms,
+    )
+    return True
 
 
 # --------------------------------------------------------------------------------------
@@ -1880,9 +1993,9 @@ def collect_room(cfg: dict, state: dict, win: WinInfo, multi: bool = False) -> i
     new_lines, why = pick_new_lines(lines, room_state)
     log.info("저장된 줄 %d개 · %s · 새 줄 %d개", len(lines), why, len(new_lines))
 
-    max_lines = int(cfg.get("max_lines_per_run") or 5000)
+    max_lines = max_lines_setting(cfg.get("max_lines_per_run"))
     skipped = 0
-    if len(new_lines) > max_lines:
+    if max_lines and len(new_lines) > max_lines:
         skipped = len(new_lines) - max_lines
         new_lines = new_lines[-max_lines:]
         log.warning("한 번에 보낼 수 있는 양(%d줄)을 넘어 오래된 %d줄은 건너뜁니다.", max_lines, skipped)
@@ -1915,7 +2028,10 @@ def collect_room(cfg: dict, state: dict, win: WinInfo, multi: bool = False) -> i
     save_state(cfg, state)
     log.info("전송 완료: 보낸 줄 %d개 · 새로 저장된 줄 %d개 (중복 %d개)", len(new_lines), inserted, len(new_lines) - inserted)
     if skipped:
-        log.warning("이번에 건너뛴 %d줄은 다음에 다시 올라가지 않습니다(양이 많은 첫 실행에서만 생깁니다).", skipped)
+        log.warning(
+            "이번에 건너뛴 %d줄은 다음에 다시 올라가지 않습니다(직접 정한 한도). 한도 없이 보내려면 config.json 의 max_lines_per_run 을 0 으로 두세요.",
+            skipped,
+        )
     return len(new_lines)
 
 
@@ -2087,6 +2203,8 @@ def selftest() -> int:
         if problems:
             print("  설정 문제 : " + ", ".join(problems))
         print(f"  자동 업데이트: {describe_update_setting(cfg)}")
+        limit = max_lines_setting(cfg.get("max_lines_per_run"))
+        print(f"  회차 한도 : {'무제한' if not limit else f'{limit}줄'} (max_lines_per_run={cfg.get('max_lines_per_run')})")
     else:
         print(f"  설정 파일 : 아직 없음 ({config_path()}) — 처음 실행하면 만들어집니다")
 
@@ -3025,7 +3143,13 @@ def main(argv: Optional[list] = None) -> int:
 
     cfg_path = Path(args.config).resolve() if args.config else config_path()
     cfg = load_config(cfg_path)
-
+    if cfg:
+        # v1.2.7: 옛 세대 설정이면 5,000줄 한도를 무제한으로 올리고, 커서를 1회 비워 백필한다.
+        # (--setup 보다 먼저 해야 설정을 다시 저장하면서 백필 표시가 지워지지 않는다.)
+        try:
+            apply_startup_migrations(cfg, cfg_path)
+        except Exception as exc:  # noqa: BLE001  (설정 폴더 권한 문제로 수집을 막지 않는다)
+            log.warning("설정 승계(백필 준비)를 마치지 못했습니다: %s", exc)
     if args.test_worker:
         if not cfg:
             print("설정 파일이 없습니다. 먼저 실행해 설정을 만들어 주세요.")
