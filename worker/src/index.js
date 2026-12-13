@@ -18,10 +18,18 @@
  *   '최근 지점 이후만' 방식으로 줄이면, 같은 말(예: "ㅋㅋ")이 반복되는 방에서
  *   새 줄이 그 사이에 끼어 있을 때 조용히 빠질 수 있어 택하지 않았습니다.
  *   읽기는 무료 한도(5백만 행/일)에 크게 못 미치고, 쓰기는 정확히 0 이 됩니다.
+ *
+ * 하루 쓰기 상한 (v1.2.0 — 같은 계정의 다른 서비스 보호)
+ *   D1 무료 한도(10만 행/일)는 Cloudflare 계정 전체에 걸립니다. 같은 계정의 단골꾹(주문 저장)이
+ *   막히지 않도록, 이 Worker 는 하루(UTC) 쓰기를 DAILY_WRITE_CAP(기본 4만 행)까지만 씁니다.
+ *     · write_usage 표에 날짜별로 쓴 행 수를 적어 둔다(그날 처음엔 오늘 저장된 줄 수로 시작값을 잡는다).
+ *     · 쓴 행 수는 D1 이 알려 주는 meta.rows_written 으로 센다(새 줄 1개 ≈ 표·인덱스·번호표 4행).
+ *     · 상한에 닿으면 들어갈 만큼만 저장하고 capped: true · deferred · retry_after 로 알린다.
+ *       하나도 못 넣으면 429 daily_write_cap. PC 수집기는 다음 날(UTC)까지 보내기를 쉰다.
  */
 
 const SERVICE = 'openchat-collector';
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 
 const MAX_ROOM_LEN = 200;
 const MAX_LINE_LEN = 8000;
@@ -29,6 +37,16 @@ const MAX_LINES_PER_REQUEST = 2000;
 const D1_BATCH_SIZE = 40; // D1 batch 한 번에 넣는 statement 수
 const D1_MAX_PARAMS = 90; // D1 은 쿼리 하나에 바인딩 파라미터 100개까지 (여유를 둔다)
 const DEFAULT_LIMIT = 200;
+/** 하루(UTC) 이 Worker 가 쓸 수 있는 D1 행 수. 계정 전체 무료 한도 10만 행 중 나머지는 단골꾹 몫. */
+const DAILY_WRITE_CAP = 40000;
+/**
+ * 새 줄 1개를 넣을 때 D1 이 세는 행 쓰기(어림): 표 1 + line_hash UNIQUE 1 + idx_messages_room_id 1
+ * + AUTOINCREMENT 번호표(sqlite_sequence) 1. 실제 값은 D1 결과의 meta.rows_written 을 쓰고,
+ * 이 값은 '몇 줄까지 넣어도 되나'를 미리 셀 때만 쓴다(넉넉하게).
+ */
+const ROWS_PER_LINE = 4;
+/** 그날 처음 셀 때 이미 저장된 줄의 행 수 — 저장 시각 인덱스가 있던 때(+1)로 넉넉히 잡는다 */
+const SEED_ROWS_PER_LINE = 5;
 const MAX_LIMIT = 1000;
 
 const CORS_HEADERS = {
@@ -107,6 +125,50 @@ async function storedHashes(env, hashes) {
   return found;
 }
 
+/** 오늘(UTC) 날짜 'YYYY-MM-DD' 와 다음 리셋까지 남은 초 */
+function utcDay(nowIso) {
+  return nowIso.slice(0, 10);
+}
+
+function secondsToNextUtcDay(nowMs) {
+  const next = new Date(nowMs);
+  next.setUTCHours(24, 0, 0, 0);
+  return Math.max(1, Math.ceil((next.getTime() - nowMs) / 1000));
+}
+
+function writeCap(env) {
+  const n = parseInt(env && env.DAILY_WRITE_CAP, 10);
+  return Number.isFinite(n) && n >= 0 ? n : DAILY_WRITE_CAP;
+}
+
+/**
+ * 오늘 이 Worker 가 쓴 D1 행 수. 그날 기록이 없으면(첫 요청·배포 직후) 오늘 저장된 줄 수로 시작값을 잡는다.
+ * 시작값을 잡을 때만 messages 를 한 번 훑는다(하루 한 번 읽기).
+ */
+async function todayUsage(env, day) {
+  const row = await env.DB.prepare('SELECT rows FROM write_usage WHERE day = ?').bind(day).first();
+  if (row) return Number(row.rows) || 0;
+  const counted = await env.DB.prepare('SELECT COUNT(*) AS count FROM messages WHERE collected_at >= ?')
+    .bind(day + 'T00:00:00.000Z')
+    .first();
+  const seed = ((counted && Number(counted.count)) || 0) * SEED_ROWS_PER_LINE + 2; // +2: 이 기록 행 자체
+  await env.DB.prepare('INSERT OR IGNORE INTO write_usage (day, rows) VALUES (?, ?)').bind(day, seed).run();
+  const again = await env.DB.prepare('SELECT rows FROM write_usage WHERE day = ?').bind(day).first();
+  return again ? Number(again.rows) || 0 : seed;
+}
+
+async function addUsage(env, day, rows) {
+  if (!rows) return;
+  await env.DB.prepare('UPDATE write_usage SET rows = rows + ? WHERE day = ?').bind(rows + 1, day).run(); // +1: 이 UPDATE
+}
+
+/** D1 결과 하나가 쓴 행 수. meta.rows_written 이 있으면 그 값, 없으면 새 줄 수 × ROWS_PER_LINE */
+function rowsWrittenOf(result) {
+  const meta = (result && result.meta) || {};
+  if (typeof meta.rows_written === 'number') return meta.rows_written;
+  return (meta.changes || 0) * ROWS_PER_LINE;
+}
+
 function isConstraintError(error) {
   const text = String((error && error.message) || error || '');
   return /UNIQUE constraint failed/i.test(text);
@@ -159,11 +221,49 @@ async function handleIngest(request, env) {
   const alreadyStored = await storedHashes(env, rows.map((row) => row.hash));
   const newRows = rows.filter((row) => !alreadyStored.has(row.hash));
 
-  // ② 진짜 새 줄만 INSERT. 경합이 나도 UNIQUE 가 막도록 OR IGNORE 는 그대로 둔다.
+  if (newRows.length === 0) {
+    return json({
+      ok: true,
+      received: rawLines.length,
+      unique: rows.length,
+      inserted: 0,
+      skipped_existing: rows.length,
+      room,
+      collected_at: now,
+    });
+  }
+
+  // ② 하루 쓰기 상한(DAILY_WRITE_CAP) 안에서 들어갈 만큼만 넣는다.
+  const nowMs = Date.parse(now);
+  const day = utcDay(now);
+  const cap = writeCap(env);
+  const used = await todayUsage(env, day);
+  const linesAllowed = Math.max(0, Math.floor((cap - used) / ROWS_PER_LINE));
+  const retryAfter = secondsToNextUtcDay(nowMs);
+  if (linesAllowed === 0) {
+    return json(
+      {
+        ok: false,
+        error: 'daily_write_cap',
+        message: '오늘(UTC) 쓰기 상한에 닿아 저장을 쉽니다. 다음 날 다시 보내 주세요.',
+        cap,
+        used,
+        deferred: newRows.length,
+        skipped_existing: rows.length - newRows.length,
+        retry_after: retryAfter,
+      },
+      429
+    );
+  }
+  const toInsert = newRows.slice(0, linesAllowed);
+  const deferred = newRows.length - toInsert.length;
+
+  // ③ 진짜 새 줄만 INSERT. 경합이 나도 UNIQUE 가 막도록 OR IGNORE 는 그대로 둔다.
   let inserted = 0;
   let raced = 0;
-  for (let i = 0; i < newRows.length; i += D1_BATCH_SIZE) {
-    const slice = newRows.slice(i, i + D1_BATCH_SIZE);
+  let written = 0;
+  for (let i = 0; i < toInsert.length; i += D1_BATCH_SIZE) {
+    const slice = toInsert.slice(i, i + D1_BATCH_SIZE);
     const statements = slice.map((row) =>
       env.DB.prepare(
         'INSERT OR IGNORE INTO messages (room, line_hash, content, collected_at) VALUES (?, ?, ?, ?)'
@@ -174,14 +274,19 @@ async function handleIngest(request, env) {
       results = await env.DB.batch(statements);
     } catch (error) {
       // 같은 줄이 동시에 들어와 UNIQUE 에 걸린 경우: 이미 저장된 것이므로 실패로 보지 않는다.
-      if (!isConstraintError(error)) throw error;
+      if (!isConstraintError(error)) {
+        await addUsage(env, day, written);
+        throw error;
+      }
       raced += slice.length;
       continue;
     }
     for (const result of results) {
       inserted += (result && result.meta && result.meta.changes) || 0;
+      written += rowsWrittenOf(result);
     }
   }
+  await addUsage(env, day, written);
 
   return json({
     ok: true,
@@ -190,6 +295,8 @@ async function handleIngest(request, env) {
     inserted,
     skipped_existing: rows.length - newRows.length,
     ...(raced ? { raced } : {}),
+    ...(deferred ? { capped: true, deferred, retry_after: retryAfter } : {}),
+    write_usage: { day, cap, used: used + written + (written ? 1 : 0) },
     room,
     collected_at: now,
   });
@@ -229,8 +336,9 @@ async function handleStats(env) {
       GROUP BY room
       ORDER BY count DESC`
   ).all();
+  // 저장 시각 인덱스를 뺐으므로(v1.2.0) 최근 시각은 가장 최근 id 의 줄에서 읽는다(id 는 들어온 순서).
   const total = await env.DB.prepare(
-    'SELECT COUNT(*) AS count, MAX(collected_at) AS last_collected_at, MAX(id) AS last_id FROM messages'
+    'SELECT COUNT(*) AS count, MAX(id) AS last_id, (SELECT collected_at FROM messages ORDER BY id DESC LIMIT 1) AS last_collected_at FROM messages'
   ).first();
 
   return json({

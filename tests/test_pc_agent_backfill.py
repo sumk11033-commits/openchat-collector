@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-v1.2.7 검증 (pytest)
+v1.2.7 · v1.2.8 검증 (pytest)
+
+- v1.2.8: 하루에 새로 저장하는 줄은 1만 개까지만. 넘으면 보낸 데까지 기록하고 다음 날 이어서 보낸다
 
 - 한 회차 업로드 한도 기본값이 0(무제한)이고, 0 을 넣어도 5,000 으로 덮어쓰지 않는다
 - 5,000줄을 넘는 방(예: 로켓그로스 17,892줄 + 새 줄)도 자르지 않고 전부 보낸다
@@ -129,7 +131,7 @@ def rocket_lines(count=17892):
 def test_default_limit_is_unlimited():
     assert C.DEFAULT_CONFIG["max_lines_per_run"] == 0
     assert C.CONFIG_VERSION == 3
-    assert C.VERSION == "1.2.7"
+    assert C.VERSION == "1.2.8"
 
 
 @pytest.mark.parametrize(
@@ -341,15 +343,165 @@ def test_upgrade_from_legacy_pc_backfills_skipped_lines(tmp_path, monkeypatch):
     assert cfg["max_lines_per_run"] == 0
     assert C.apply_startup_migrations(cfg, path) is True
 
+    # v1.2.8: 하루에 새 줄 1만 개까지만 저장한다 — 첫날은 오래된 1만 줄만
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-13")
     state = C.load_state(cfg)
     sent = C.run_once(cfg, state)
 
-    assert sent == 22892  # 한 회차에 전부
-    assert sum(len(call["lines"]) for call in fake.calls) == 22892
-    assert len(fake.calls) == 229  # 100줄씩 229번(마지막 92줄)
+    assert sent == 10000
+    assert sum(len(call["lines"]) for call in fake.calls) == 10000
+    assert len(fake.calls) == 100  # 100줄씩 100번
     assert fake.calls[0]["lines"][0].endswith("정보 0")
+    assert fake.calls[-1]["lines"][-1].endswith("정보 9999")
     assert exported["count"] == 1
-    # 다음 회차에는 다시 올리지 않는다
+    saved = read_json(tmp_path / "state.json")
+    assert saved["rooms"]["로켓그로스 로켓배송 정보공유"]["line_count"] == 10000
+    assert saved["daily"] == {"day": "2026-12-13", "inserted": 10000, "blocked": "daily_limit"}
+    fake.already_stored.update(all_lines[:10000])
+
+    # 같은 날 다시 돌면 저장(Ctrl+S)도 전송도 하지 않는다
+    fake.calls.clear()
+    assert C.run_once(cfg, C.load_state(cfg)) == 0
+    assert fake.calls == [] and exported["count"] == 1
+
+    # 다음 날: 남은 7,892줄(새 줄) + 이미 있는 5,000줄을 이어서 보낸다
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-14")
+    sent2 = C.run_once(cfg, C.load_state(cfg))
+    assert sent2 == 12892
+    assert fake.calls[0]["lines"][0].endswith("정보 10000")
+    assert fake.calls[-1]["lines"][-1].endswith("정보 22891")
+    saved = read_json(tmp_path / "state.json")
+    assert saved["rooms"]["로켓그로스 로켓배송 정보공유"]["line_count"] == 22892
+    assert saved["daily"]["inserted"] == 7892 and saved["daily"]["blocked"] == ""
+
+    # 그다음 회차에는 다시 올리지 않는다
     fake.calls.clear()
     assert C.run_once(cfg, C.load_state(cfg)) == 0
     assert fake.calls == []
+
+
+def base_cfg(tmp_path, **overrides):
+    cfg = dict(C.DEFAULT_CONFIG)
+    cfg.update(
+        {
+            "worker_url": "https://x.workers.dev",
+            "ingest_token": "tok",
+            "room_title_keyword": "",
+            "export_dir": str(tmp_path / "exports"),
+            "state_file": str(tmp_path / "state.json"),
+            "idle_seconds_before_capture": 0,
+        }
+    )
+    cfg.update(overrides)
+    return cfg
+
+
+# --------------------------------------------------------------------------------------
+# v1.2.8 하루 저장 한도
+# --------------------------------------------------------------------------------------
+def test_daily_limit_default_and_setting():
+    assert C.DEFAULT_CONFIG["max_new_lines_per_day"] == 10000
+    assert C.CONFIG_VERSION == 3  # 설정 세대를 올리지 않는다(올리면 백필이 또 돈다)
+    assert C.daily_lines_setting(None) == 10000
+    assert C.daily_lines_setting("") == 10000
+    assert C.daily_lines_setting("abc") == 10000
+    assert C.daily_lines_setting(0) == 0
+    assert C.daily_lines_setting(-1) == 0
+    assert C.daily_lines_setting(2500) == 2500
+
+
+def test_daily_limit_counts_only_newly_stored_lines(tmp_path, monkeypatch):
+    """이미 서버에 있는 줄은 한도에 세지 않는다."""
+    fake = install_fake_requests(monkeypatch)
+    use_fake_windows(monkeypatch, ["방"])
+    lines = rocket_lines(300)
+    fake_export_dir(monkeypatch, lines)
+    fake.already_stored = set(lines[:200])
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-13")
+    cfg = base_cfg(tmp_path, max_new_lines_per_day=150)
+
+    sent = C.run_once(cfg, C.load_state(cfg))
+    # 앞 200줄은 이미 있어 0개, 뒤 100줄이 새로 저장 → 한도(150) 안
+    assert sent == 300
+    saved = read_json(tmp_path / "state.json")
+    assert saved["daily"]["inserted"] == 100 and saved["daily"]["blocked"] == ""
+    assert saved["rooms"]["방"]["line_count"] == 300
+
+
+def test_daily_limit_shared_across_rooms(tmp_path, monkeypatch):
+    fake = install_fake_requests(monkeypatch)
+    use_fake_windows(monkeypatch, ["방A", "방B"])
+    fake_export_dir(monkeypatch, rocket_lines(250))
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-13")
+    cfg = base_cfg(tmp_path, max_new_lines_per_day=300)
+
+    sent = C.run_once(cfg, C.load_state(cfg))
+    assert sent == 300  # 방A 250 + 방B 50
+    saved = read_json(tmp_path / "state.json")
+    assert saved["rooms"]["방A"]["line_count"] == 250
+    assert saved["rooms"]["방B"]["line_count"] == 50
+    assert saved["rooms"]["방B"]["last_hash"] == C.line_hash(rocket_lines(250)[49])
+    assert [len(c["lines"]) for c in fake.calls if c["room"] == "방B"] == [50]
+
+
+class CapResponse:
+    def __init__(self, status, payload):
+        self.status_code = status
+        self._payload = payload
+        self.text = json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+def test_server_cap_429_stops_and_keeps_cursor(tmp_path, monkeypatch):
+    fake = install_fake_requests(monkeypatch)
+    use_fake_windows(monkeypatch, ["방"])
+    lines = rocket_lines(300)
+    fake_export_dir(monkeypatch, lines)
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-13")
+    original = fake.post
+
+    def post(url, json=None, headers=None, timeout=None):  # noqa: A002
+        if len(fake.calls) >= 2:
+            fake.calls.append({"room": json["room"], "lines": list(json["lines"])})
+            return CapResponse(429, {"ok": False, "error": "daily_write_cap", "retry_after": 3600})
+        return original(url, json=json, headers=headers, timeout=timeout)
+
+    fake.post = post
+    cfg = base_cfg(tmp_path)
+    sent = C.run_once(cfg, C.load_state(cfg))
+    assert sent == 200  # 두 묶음까지만 처리
+    saved = read_json(tmp_path / "state.json")
+    assert saved["rooms"]["방"]["line_count"] == 200
+    assert saved["rooms"]["방"]["last_error"] is None
+    assert saved["daily"]["blocked"] == "server_cap"
+
+
+def test_server_capped_partial_does_not_advance_past_chunk(tmp_path, monkeypatch):
+    fake = install_fake_requests(monkeypatch)
+    use_fake_windows(monkeypatch, ["방"])
+    fake_export_dir(monkeypatch, rocket_lines(250))
+    monkeypatch.setattr(C, "utc_today", lambda: "2026-12-13")
+
+    def post(url, json=None, headers=None, timeout=None):  # noqa: A002
+        fake.calls.append({"room": json["room"], "lines": list(json["lines"])})
+        if len(fake.calls) == 2:
+            return CapResponse(200, {"ok": True, "inserted": 40, "capped": True, "deferred": 60})
+        return CapResponse(200, {"ok": True, "inserted": len(json["lines"])})
+
+    fake.post = post
+    cfg = base_cfg(tmp_path)
+    assert C.run_once(cfg, C.load_state(cfg)) == 100
+    saved = read_json(tmp_path / "state.json")
+    assert saved["rooms"]["방"]["line_count"] == 100  # 일부만 들어간 묶음은 다음 날 다시 보냄
+    assert saved["daily"] == {"day": "2026-12-13", "inserted": 140, "blocked": "server_cap"}
+
+
+def test_unlimited_daily_setting(tmp_path, monkeypatch):
+    fake = install_fake_requests(monkeypatch)
+    use_fake_windows(monkeypatch, ["방"])
+    fake_export_dir(monkeypatch, rocket_lines(12000))
+    cfg = base_cfg(tmp_path, max_new_lines_per_day=0)
+    assert C.run_once(cfg, C.load_state(cfg)) == 12000
+    assert sum(len(c["lines"]) for c in fake.calls) == 12000

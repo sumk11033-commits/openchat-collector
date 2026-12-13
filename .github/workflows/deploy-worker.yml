@@ -187,10 +187,18 @@ jobs:
           STAMP="${GITHUB_RUN_ID:-local}-$(date +%s)"
 
           echo "POST $BASE/ingest (정상 토큰)"
-          curl -fsS -X POST "$BASE/ingest" \
+          code="$(curl -sS -o ingest.json -w '%{http_code}' -X POST "$BASE/ingest" \
             -H "Authorization: Bearer $INGEST_TOKEN" \
             -H 'Content-Type: application/json' \
-            -d "{\"room\":\"자가점검\",\"lines\":[\"배포 확인 1 $STAMP\",\"배포 확인 2 $STAMP\"]}" | tee ingest.json
+            -d "{\"room\":\"자가점검\",\"lines\":[\"배포 확인 1 $STAMP\",\"배포 확인 2 $STAMP\"]}")"
+          cat ingest.json; echo
+          if [ "$code" = "429" ] && grep -q daily_write_cap ingest.json; then
+            # v1.2.0: 오늘 쓰기 상한을 이미 다 쓴 날 — 배포는 정상이고 상한이 제대로 막고 있다.
+            echo "::notice::오늘 하루 쓰기 상한을 이미 다 써서 저장 확인은 건너뜁니다(상한 동작 확인)."
+            python3 -c "import json; h=json.load(open('health.json')); assert h['ok'] is True, h; print('health', h)"
+            exit 0
+          fi
+          [ "$code" = "200" ] || { echo "::error::정상 토큰 ingest 가 200 이 아닙니다 ($code)"; exit 1; }
 
           echo "POST $BASE/ingest (같은 내용 재전송 → inserted 0)"
           curl -fsS -X POST "$BASE/ingest" \

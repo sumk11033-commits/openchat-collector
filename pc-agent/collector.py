@@ -85,6 +85,15 @@ r"""
   · 새 버전이 있으면 내려받아 검증한 뒤 교체·재시작하고, 이미 최신이면 그 자리에서 한 번 더 수집합니다.
   · 입력은 데몬 스레드가 읽으므로 대기가 막히지 않고, 콘솔이 없는 곳(백그라운드·테스트)에서는 조용히 무시됩니다.
 
+하루 저장 한도 (v1.2.8)
+----------------------
+  · Cloudflare D1 무료 요금제는 계정 전체에서 하루 10만 행까지만 쓸 수 있습니다(한국 시각 오전 9시에 초기화).
+    옛 대화를 한꺼번에 올리면 이 한도를 넘겨 같은 계정의 다른 서비스까지 저장이 막힙니다.
+  · 그래서 하루에 서버에 새로 저장하는 줄을 max_new_lines_per_day(기본 1만 줄)까지만 보냅니다.
+    오래된 줄부터 보내고, 한도에 닿으면 보낸 데까지만 기록해 두었다가 다음 날 이어서 보냅니다.
+  · 한도를 다 쓴 날은 저장(Ctrl+S)도 하지 않고 쉽니다. 서버(Worker v1.2.0)가 하루 상한(429)으로
+    답해도 같은 방식으로 멈춥니다.
+
 여러 방 한꺼번에 (v1.1.0)
 ------------------------
   · room_title_keyword 에 쉼표로 키워드를 여러 개 적으면  (예: "피클, 뮤즈, AI로 돈")
@@ -138,12 +147,12 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.7"
+VERSION = "1.2.8"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -181,6 +190,10 @@ DEFAULT_CONFIG = {
     #: 한 회차에 보낼 최대 줄 수. 0 이하이면 무제한 — 저장된 대화를 자르지 않고 전부 보낸다.
     #: v1.2.7 부터 기본이 무제한(0)이다(옛 기본값 5000 은 오래된 줄을 건너뛰었다).
     "max_lines_per_run": 0,
+    #: 하루(UTC, 한국 시각 오전 9시에 바뀜)에 서버에 새로 저장할 최대 줄 수 (v1.2.8).
+    #: 옛 대화를 한꺼번에 올리다 Cloudflare D1 하루 쓰기 한도(계정 전체 10만 행)를 넘기지 않도록
+    #: 나눠 보낸다. 다 쓰면 그날은 수집을 쉬고, 다음 날 이어서 보낸다. 0 이하이면 무제한.
+    "max_new_lines_per_day": 10000,
     "save_dialog_timeout_seconds": 25,
     "overwrite_confirm": True,
     "state_file": "./state.json",
@@ -203,6 +216,10 @@ LEGACY_UPDATE_CHECK_MINUTES = 30
 LEGACY_MAX_LINES_PER_RUN = 5000
 #: 무제한을 뜻하는 값 — 자르지 않고 저장된 대화 전체를 보낸다.
 MAX_LINES_UNLIMITED = 0
+#: 하루 새 줄 기본 한도(v1.2.8) — Worker 의 하루 쓰기 상한(4만 행 ≈ 1만 줄)과 맞춘다.
+DAILY_NEW_LINES_DEFAULT = 10000
+#: state.json 에 적는 오늘(UTC) 전송 기록 키
+DAILY_STATE_KEY = "daily"
 #: 설정을 읽을 때만 쓰는 내부 표시(config.json 에는 쓰지 않는다).
 #: v1.2.7: 옛 세대 설정을 읽었다 → state.json 커서를 1회 비워 백필한다.
 BACKFILL_PENDING_KEY = "_backfill_pending"
@@ -365,6 +382,17 @@ def max_lines_setting(value) -> int:
     except (TypeError, ValueError):
         return MAX_LINES_UNLIMITED
     return number if number > 0 else MAX_LINES_UNLIMITED
+
+
+def daily_lines_setting(value) -> int:
+    """max_new_lines_per_day 를 숫자로 읽는다. 0 이하는 무제한(0), 빈 값·잘못된 값은 기본 1만 줄."""
+    if isinstance(value, bool) or value is None or str(value).strip() == "":
+        return DAILY_NEW_LINES_DEFAULT
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return DAILY_NEW_LINES_DEFAULT
+    return number if number > 0 else 0
 
 
 def public_config(cfg: dict) -> dict:
@@ -543,6 +571,32 @@ def reset_room_cursors(state: dict) -> int:
             entry["last_hash"] = ""
             touched += 1
     return touched
+
+
+def utc_today() -> str:
+    """D1 하루 한도가 바뀌는 기준 날짜(UTC). 한국 시각으로는 오전 9시에 바뀐다."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def daily_entry(state: dict) -> dict:
+    """오늘(UTC) 전송 기록. 날짜가 바뀌면 새로 시작한다."""
+    today = utc_today()
+    entry = state.get(DAILY_STATE_KEY)
+    if not isinstance(entry, dict) or entry.get("day") != today:
+        entry = {"day": today, "inserted": 0, "blocked": ""}
+        state[DAILY_STATE_KEY] = entry
+    return entry
+
+
+def daily_remaining(cfg: dict, state: dict) -> Optional[int]:
+    """오늘 더 저장할 수 있는 새 줄 수. 무제한이면 None, 오늘 멈춤 상태면 0."""
+    entry = daily_entry(state)
+    if entry.get("blocked"):
+        return 0
+    limit = daily_lines_setting(cfg.get("max_new_lines_per_day"))
+    if not limit:
+        return None
+    return max(0, limit - int(entry.get("inserted") or 0))
 
 
 def apply_startup_migrations(cfg: dict, path: Optional[Path] = None) -> bool:
@@ -1873,15 +1927,47 @@ def pick_new_lines(lines: list, room_state: dict) -> tuple:
 
 def send_lines(cfg: dict, room: str, lines: list) -> int:
     """Worker /ingest 로 나눠 보낸다. 새로 저장된 줄 수를 돌려주고, 실패하면 예외."""
+    inserted, _sent, _stop = send_lines_limited(cfg, room, lines, None)
+    return inserted
+
+
+def _daily_cap_reply(response) -> Optional[dict]:
+    """Worker v1.2.0 의 하루 쓰기 상한 응답(429 daily_write_cap)이면 본문을 돌려준다."""
+    if response.status_code != 429:
+        return None
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(body, dict) and body.get("error") == "daily_write_cap":
+        return body
+    return None
+
+
+def send_lines_limited(cfg: dict, room: str, lines: list, budget: Optional[int]) -> tuple:
+    """오래된 줄부터 나눠 보내되, 오늘 새로 저장할 줄이 budget 에 닿으면 멈춘다(v1.2.8).
+
+    돌려주는 값: (새로 저장된 줄 수, 앞에서부터 끝까지 처리한 줄 수, 멈춘 이유 또는 "")
+    - budget 이 None 이면 무제한.
+    - 서버가 하루 상한(429 daily_write_cap)이나 일부만 저장(capped)으로 답하면 그 묶음은
+      처리하지 않은 것으로 보고 멈춘다. 다음에 다시 보내면 이미 들어간 줄은 서버가 걸러 낸다.
+    """
     import requests  # 여기서 import: --selftest 에서도 확인 가능
 
     url = normalize_worker_url(cfg["worker_url"]) + "/ingest"
     headers = {"Authorization": f"Bearer {cfg['ingest_token']}", "Content-Type": "application/json"}
     chunk = max(1, min(500, int(cfg.get("chunk_size") or 100)))
     inserted = 0
+    start = 0
 
-    for start in range(0, len(lines), chunk):
-        part = lines[start : start + chunk]
+    while start < len(lines):
+        size = chunk
+        if budget is not None:
+            remaining = budget - inserted
+            if remaining <= 0:
+                return inserted, start, "daily_limit"
+            size = min(chunk, remaining)
+        part = lines[start : start + size]
         payload = {"room": room, "lines": part}
         last_error = None
         for attempt in range(1, 4):
@@ -1889,6 +1975,8 @@ def send_lines(cfg: dict, room: str, lines: list) -> int:
                 response = requests.post(url, json=payload, headers=headers, timeout=30)
                 if response.status_code == 401:
                     raise RuntimeError("토큰이 맞지 않습니다(401). config.json 의 ingest_token 을 확인해 주세요.")
+                if _daily_cap_reply(response) is not None:
+                    return inserted, start, "server_cap"
                 if response.status_code >= 500:
                     last_error = f"서버 오류 {response.status_code}: {response.text[:200]}"
                     time.sleep(2 * attempt)
@@ -1897,6 +1985,8 @@ def send_lines(cfg: dict, room: str, lines: list) -> int:
                     raise RuntimeError(f"요청 거부 {response.status_code}: {response.text[:300]}")
                 body = response.json()
                 inserted += int(body.get("inserted") or 0)
+                if isinstance(body, dict) and body.get("capped"):
+                    return inserted, start, "server_cap"
                 last_error = None
                 break
             except RuntimeError:
@@ -1906,7 +1996,8 @@ def send_lines(cfg: dict, room: str, lines: list) -> int:
                 time.sleep(2 * attempt)
         if last_error:
             raise RuntimeError(f"{len(part)}줄 전송 실패: {last_error}")
-    return inserted
+        start += len(part)
+    return inserted, start, ""
 
 
 def wait_until_idle(seconds: float, max_wait: float) -> bool:
@@ -1984,6 +2075,13 @@ def collect_room(cfg: dict, state: dict, win: WinInfo, multi: bool = False) -> i
     room = room_display_name(cfg, win, multi)
     file_label = room_title_of(win) if multi else ""
     _key, room_state = acquire_room_state(cfg, state, win)
+
+    # v1.2.8: 오늘 저장 한도를 다 썼으면 저장(Ctrl+S)도 하지 않고 다음 날(한국 시각 오전 9시)까지 쉰다.
+    budget = daily_remaining(cfg, state)
+    if budget == 0:
+        log.info("오늘 저장 한도를 다 써서 방 '%s' 은 쉽니다. 한국 시각 오전 9시 이후에 이어서 보냅니다.", room)
+        return 0
+
     log.info("방 '%s' (창: %s) 수집 시작", room, win.title)
 
     wait_until_idle(float(cfg.get("idle_seconds_before_capture") or 0), float(cfg.get("idle_max_wait_seconds") or 60))
@@ -2013,19 +2111,34 @@ def collect_room(cfg: dict, state: dict, win: WinInfo, multi: bool = False) -> i
         log.info("새로 올릴 내용이 없습니다.")
         return 0
 
-    inserted = send_lines(cfg, room, new_lines)
+    inserted, sent, stop = send_lines_limited(cfg, room, new_lines, budget)
 
+    # new_lines 는 늘 lines 의 뒷부분이다 — 보낸 데까지만 지점을 옮겨, 남은 줄은 다음 날 이어서 보낸다.
+    done = len(lines) - len(new_lines) + sent
+    entry = daily_entry(state)
+    entry["inserted"] = int(entry.get("inserted") or 0) + inserted
+    if stop:
+        entry["blocked"] = stop
     room_state.update(
         {
             "room": room,
-            "line_count": len(lines),
-            "last_hash": line_hash(lines[-1]) if lines else "",
-            "total_sent": int(room_state.get("total_sent") or 0) + len(new_lines),
+            "line_count": done,
+            "last_hash": line_hash(lines[done - 1]) if done > 0 else "",
+            "total_sent": int(room_state.get("total_sent") or 0) + sent,
             "last_run": datetime.now().isoformat(timespec="seconds"),
             "last_error": None,
         }
     )
     save_state(cfg, state)
+    if stop:
+        log.warning(
+            "오늘 저장 한도에 닿아 멈춥니다(%s): 보낸 줄 %d개 · 새로 저장된 줄 %d개 · 남은 %d줄은 한국 시각 오전 9시 이후에 이어서 보냅니다.",
+            "서버 상한" if stop == "server_cap" else f"하루 {daily_lines_setting(cfg.get('max_new_lines_per_day'))}줄",
+            sent,
+            inserted,
+            len(new_lines) - sent,
+        )
+        return sent
     log.info("전송 완료: 보낸 줄 %d개 · 새로 저장된 줄 %d개 (중복 %d개)", len(new_lines), inserted, len(new_lines) - inserted)
     if skipped:
         log.warning(
@@ -2205,6 +2318,8 @@ def selftest() -> int:
         print(f"  자동 업데이트: {describe_update_setting(cfg)}")
         limit = max_lines_setting(cfg.get("max_lines_per_run"))
         print(f"  회차 한도 : {'무제한' if not limit else f'{limit}줄'} (max_lines_per_run={cfg.get('max_lines_per_run')})")
+        daily = daily_lines_setting(cfg.get("max_new_lines_per_day"))
+        print(f"  하루 한도 : {'무제한' if not daily else f'새 줄 {daily}줄'} (max_new_lines_per_day={cfg.get('max_new_lines_per_day')})")
     else:
         print(f"  설정 파일 : 아직 없음 ({config_path()}) — 처음 실행하면 만들어집니다")
 

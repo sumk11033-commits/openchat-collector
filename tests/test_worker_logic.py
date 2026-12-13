@@ -151,7 +151,18 @@ function makeDB() {
   // D1 이 세는 '행 쓰기'를 흉내 낸다: INSERT 문을 몇 번 실행했는지(insertCalls),
   // 그중 실제로 새 행이 들어간 수(rowsWritten).
   var stats = { insertCalls: 0, rowsWritten: 0 };
+  // v1.2.0: 날짜별 쓰기 기록(write_usage)
+  var usage = {};
   function insert(sql, args) {
+    if (/INSERT OR IGNORE INTO write_usage/i.test(sql)) {
+      if (usage[args[0]] === undefined) { usage[args[0]] = args[1]; return 1; }
+      return 0;
+    }
+    if (/UPDATE write_usage SET rows = rows \+ \? WHERE day = \?/i.test(sql)) {
+      if (usage[args[1]] === undefined) return 0;
+      usage[args[1]] += args[0];
+      return 1;
+    }
     if (!/INSERT OR IGNORE INTO messages/i.test(sql)) throw new Error('unexpected insert sql: ' + sql);
     stats.insertCalls++;
     var room = args[0], hash = args[1], content = args[2], at = args[3];
@@ -161,6 +172,12 @@ function makeDB() {
     return 1;
   }
   function select(sql, args) {
+    if (/SELECT rows FROM write_usage WHERE day = \?/i.test(sql)) {
+      return { results: usage[args[0]] === undefined ? [] : [{ rows: usage[args[0]] }] };
+    }
+    if (/COUNT\(\*\) AS count FROM messages WHERE collected_at >= \?/i.test(sql)) {
+      return { results: [{ count: rows.filter(function (r) { return r.collected_at >= args[0]; }).length }] };
+    }
     // v1.1.0: 받은 해시 중 이미 저장된 것만 읽기
     if (/line_hash IN \(/i.test(sql)) {
       var want = {};
@@ -182,7 +199,7 @@ function makeDB() {
       out.sort(function (a, b) { return b.count - a.count; });
       return { results: out };
     }
-    if (/MAX\(id\) AS last_id, MAX\(collected_at\)/.test(sql) || /COUNT\(\*\) AS count, MAX\(collected_at\)/.test(sql)) {
+    if (/COUNT\(\*\) AS count, MAX\(id\) AS last_id, \(SELECT collected_at/.test(sql)) {
       var lastId = 0, lastAt = null;
       rows.forEach(function (r) { if (r.id > lastId) lastId = r.id; if (!lastAt || r.collected_at > lastAt) lastAt = r.collected_at; });
       return { results: [{ count: rows.length, last_collected_at: lastAt, last_id: lastId }] };
@@ -200,6 +217,7 @@ function makeDB() {
   return {
     rows: rows,
     stats: stats,
+    usage: usage,
     prepare: function (sql) {
       var st = {
         sql: sql, args: [],
@@ -349,6 +367,53 @@ async function run() {
   r = await __worker.fetch(makeRequest('https://x.workers.dev/stats', { headers: auth }), { DB: DB, INGEST_TOKEN: '' });
   j = await r.json();
   check('토큰 미설정 시 /stats → 500 안내', r.status === 500 && j.error === 'ingest_token_not_configured', j);
+
+  // ---------- v1.2.0: 하루 쓰기 상한 ----------
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/health'), env);
+  j = await r.json();
+  check('Worker 버전 1.2.0', j.version === '1.2.0', j);
+
+  // 새 D1: 상한 = 시작값(2) + 줄 3개 × 4행 = 14 → 3줄만 들어가고 나머지는 미룸
+  var DB2 = makeDB();
+  var env2 = { DB: DB2, INGEST_TOKEN: 'tok-123', DAILY_WRITE_CAP: '14' };
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'cap', lines: ['c1', 'c2', 'c3', 'c4', 'c5'] }) }), env2);
+  j = await r.json();
+  check(
+    '상한에 걸리면 들어갈 만큼만 저장하고 나머지는 미룸(capped)',
+    r.status === 200 && j.inserted === 3 && j.capped === true && j.deferred === 2 && j.retry_after > 0 && DB2.rows.length === 3,
+    j
+  );
+  var today = Object.keys(DB2.usage)[0];
+  check('쓴 행 수를 write_usage 에 기록', !!today && DB2.usage[today] === 2 + 12 + 1, DB2.usage);
+
+  var callsBefore2 = DB2.stats.insertCalls;
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'cap', lines: ['c1', 'c2', 'c3', 'c4', 'c5'] }) }), env2);
+  j = await r.json();
+  check(
+    '상한을 다 쓰면 429 daily_write_cap, 아무것도 쓰지 않음',
+    r.status === 429 && j.error === 'daily_write_cap' && j.deferred === 2 && j.skipped_existing === 3 && DB2.stats.insertCalls === callsBefore2 && j.retry_after > 0,
+    j
+  );
+
+  var usageBefore = DB2.usage[today];
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'cap', lines: ['c1', 'c2'] }) }), env2);
+  j = await r.json();
+  check('상한에 걸려도 이미 있는 줄 재전송은 200 (쓰기 없음)', r.status === 200 && j.inserted === 0 && DB2.usage[today] === usageBefore, j);
+
+  // 오늘 이미 저장된 줄이 있으면(배포 전 쓰기) 그만큼 시작값을 잡는다: 2줄 × 5 + 2 = 12
+  var DB3 = makeDB();
+  var nowIso = new Date().toISOString();
+  DB3.rows.push({ id: 1, room: 'old', line_hash: 'h1', content: 'x', collected_at: nowIso });
+  DB3.rows.push({ id: 2, room: 'old', line_hash: 'h2', content: 'y', collected_at: nowIso });
+  var env3 = { DB: DB3, INGEST_TOKEN: 'tok-123', DAILY_WRITE_CAP: '20' };
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'cap', lines: ['d1', 'd2', 'd3'] }) }), env3);
+  j = await r.json();
+  check('오늘 이미 쓴 줄을 시작값에 반영 (남은 8행 → 2줄만)', j.inserted === 2 && j.deferred === 1 && j.write_usage.used >= 12, j);
+
+  // 기본 상한은 4만 행
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'cap', lines: ['e1'] }) }), env);
+  j = await r.json();
+  check('기본 상한 40000', j.write_usage && j.write_usage.cap === 40000 && !j.capped, j.write_usage);
 }
 """
 

@@ -15,6 +15,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 - 다시 올리기 줄이기: 저장 창이 앞으로 밀려도 지난번 지점을 **파일 앞부분까지** 찾아 새 줄만 보냅니다 (v1.2.5)
 - 덮어쓰기 확인 창 없애기: 저장 전에 예전 `.txt` 를 `…txt.prev` 로 옆으로 치워 `"…이(가) 이미 있습니다. 바꾸시겠습니까?"` 창이 뜨지 않습니다 — 저장이 실패하면 예전 파일을 되돌립니다 (v1.2.6)
 - 5,000줄 제한 해제: 한 회차 업로드 한도 기본값이 **무제한(`max_lines_per_run: 0`)** 이라 긴 방의 옛 글도 **자르지 않고 전부** 올라갑니다. 옛 `config.json`(config_version 2)은 처음 실행할 때 한도를 0 으로 올리고 `state.json` 커서를 **1회** 비워, 제한 때문에 건너뛰었던 줄까지 자동으로 다시 보냅니다 (v1.2.7)
+- 하루 저장 한도: 옛 대화를 한꺼번에 올려 Cloudflare D1 하루 쓰기 한도(계정 전체 10만 행)를 넘기지 않도록, PC 는 하루에 **새 줄 1만 개(`max_new_lines_per_day: 10000`)** 까지만 저장하고 나머지는 다음 날(한국 오전 9시 이후) 이어서 보냅니다 (v1.2.8). 서버(Worker v1.2.0)도 하루 **4만 행**을 넘기면 저장을 멈추고 `429 daily_write_cap` 으로 답해, 같은 계정의 다른 서비스는 계속 저장할 수 있습니다. 쓰지 않던 `collected_at` 인덱스도 빼서 줄마다 쓰기가 1행 줄었습니다
 
 ```
 카카오톡 오픈채팅방  ──Ctrl+S──▶  exports/방이름.txt  ──새 줄만──▶  Worker(/ingest)  ──▶  D1
@@ -176,7 +177,7 @@ PC 카카오톡의 **오픈채팅방 대화를 주기적으로 텍스트로 저�
 | 요청 | 설명 |
 |---|---|
 | `GET /health` | 살아 있는지 확인 → `{"ok":true}` |
-| `POST /ingest` | `{"room":"방이름","lines":["줄1","줄2"]}` → `{received, unique, inserted, skipped_existing}` — `skipped_existing` 은 이미 저장돼 있어 건너뛴 줄 수 (v1.1.0) |
+| `POST /ingest` | `{"room":"방이름","lines":["줄1","줄2"]}` → `{received, unique, inserted, skipped_existing}` — `skipped_existing` 은 이미 저장돼 있어 건너뛴 줄 수 (v1.1.0). 하루 상한에 걸리면 들어갈 만큼만 넣고 `capped·deferred·retry_after` 를 붙이며, 다 쓰면 `429 {"error":"daily_write_cap"}` (v1.2.0) |
 | `GET /messages?room=방이름&since_id=0&limit=200` | 저장된 줄 읽기 (id 오름차순, `last_id` 로 다음 페이지) |
 | `GET /stats` | 방별 개수·최근 수집 시각 |
 
