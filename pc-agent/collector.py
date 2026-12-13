@@ -1,11 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.7
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.9
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+카카오톡 자체 팝업(EVA_Window_Dblclk) 닫기 (v1.2.9)
+--------------------------------------------------
+  · 모니터 사진에서 `[폴더열기 | 확인]` 완료 팝업이 2개 떠 있는데도 닫히지 않았고,
+    그 팝업이 포커스를 쥔 채 남아 모든 방이
+    `지금 포커스를 잡고 있는 창: 클래스 EVA_Window_Dblclk [KakaoTalk.exe]` 로 실패했습니다.
+  · 원인: 카카오톡은 이 팝업을 창 안에 **직접 그려서 자식 컨트롤 글자가 비어 있습니다.**
+    v1.2.8 까지는 `확인`/`OK` 버튼 글자가 보여야만 팝업으로 인식했습니다.
+  · 이제 자식 글자가 없어도 아래를 **모두** 만족하면 그 팝업으로 보고 닫습니다.
+      카카오톡 창 · 메인 창(친구목록) 제목 아님 · `저장`/`덮어쓰` 글자 없음 ·
+      글자 입력칸(RichEdit/Edit) 없음(채팅방 아님) · 지금 열려 있는 채팅방 창 아님 ·
+      보이는 창(너비 120·높이 80 이상 — 0x0 트레이·숨김 보조창 제외) · 그리고
+      (제목 없는 EVA_Window_Dblclk 이 포커스를 쥐었거나, 너비 520·높이 360 이하의 작은 창).
+  · 닫기 순서에 **창 오른쪽 아래([확인] 자리) 클릭** 을 더했습니다 — 커서는 움직이지 않고
+    그 창에만 마우스 메시지를 넣습니다.
+  · 포커스가 실패할 때마다 **포커스를 쥔 카카오톡 팝업이면 그 창을 닫고** 다시 시도합니다.
 
 5,000줄 제한 해제 · 과거 글 자동 백필 (v1.2.7)
 ----------------------------------------------
@@ -152,7 +168,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.8"
+VERSION = "1.2.9"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -169,6 +185,10 @@ WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 BM_CLICK = 0x00F5
+#: 직접 그린 팝업의 [확인] 자리를 누를 때 쓰는 마우스 메시지 (v1.2.9)
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+MK_LBUTTON = 0x0001
 # 대화상자 표준 버튼 ID — '다른 이름으로 저장 확인'의 '예'는 ID 6 이다(v1.2.6)
 DLG_IDYES = 6
 
@@ -626,6 +646,17 @@ def apply_startup_migrations(cfg: dict, path: Optional[Path] = None) -> bool:
     return True
 
 
+#: Win32 RECT — 창 크기(GetWindowRect/GetClientRect)를 읽는 데 쓴다.
+#: Windows 가 아니어도 구조 정의는 있어야 한다(같은 크기의 구조체면 된다).
+class RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
 # --------------------------------------------------------------------------------------
 # Windows API
 # --------------------------------------------------------------------------------------
@@ -683,6 +714,11 @@ if IS_WINDOWS:
     user32.CloseDesktop.restype = wintypes.BOOL
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
+    # 창 크기 — 자식 글자가 없는 카카오톡 자체 팝업을 작은 대화상자로 알아보는 데 쓴다 (v1.2.9)
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
     # keybd_event(BYTE bVk, BYTE bScan, DWORD dwFlags, ULONG_PTR dwExtraInfo)
     user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p]
     user32.keybd_event.restype = None
@@ -1095,6 +1131,10 @@ def focus_window(hwnd: int, settle: float = 0.6, attempts: int = 3) -> bool:
         log.debug("창 포커스 %d/%d회 실패 — 다시 시도", attempt, attempts)
         # 실패했다면 팝업이 새로 떴거나 미처 못 닫은 것일 수 있다 — 한 번 더 정리한다.
         dismiss_kakao_export_popups(attempts=1)
+        # v1.2.9: 포커스를 쥐고 있는 창이 카카오톡 자체 팝업(EVA_Window_Dblclk, 자식 글자 없음)이면
+        #         그 창을 닫고 다시 시도한다. 채팅방·메인 창이면 그대로 둔다.
+        if close_foreground_kakao_popup():
+            log.debug("포커스를 쥔 카카오톡 팝업을 닫았습니다 — 방 창을 다시 올려 봅니다.")
         time.sleep(0.4)
 
     if pywinauto_set_focus(hwnd):
@@ -1439,6 +1479,14 @@ CONFIRM_BUTTON_TEXTS = {"확인", "확인(o)", "확인(y)", "ok", "close", "닫�
 POPUP_CANCEL_TEXTS = {"취소", "아니오", "아니요", "no", "cancel", "cancle"}
 #: 글자 입력칸 클래스 — 이것이 있으면 채팅방 창이다(절대 닫지 않는다)
 TEXT_INPUT_CLASSES = ("edit", "richedit", "richedit20a", "richedit20w", "richedit50w")
+#: 카카오톡이 직접 그리는(자식 컨트롤 글자가 빈) 팝업의 창 클래스 (v1.2.9)
+KAKAO_POPUP_CLASS = "eva_window_dblclk"
+#: 자식 글자가 없는 창을 '작은 대화상자' 로 볼 최대 크기(픽셀). 이보다 크면 채팅방·메인 창이다.
+POPUP_MAX_WIDTH = 520
+POPUP_MAX_HEIGHT = 360
+#: 0x0 트레이·숨김 보조창은 닫지 않는다 — 이보다 작으면 팝업이 아니다 (v1.2.9)
+POPUP_MIN_WIDTH = 120
+POPUP_MIN_HEIGHT = 80
 
 
 @dataclass
@@ -1446,7 +1494,9 @@ class KakaoPopup:
     """닫아야 할 카카오톡 팝업 하나."""
 
     win: WinInfo
-    kind: str = "export"  # 'export' = 대화 내보내기 완료, 'alert' = 제목 없는 완료 알림
+    #: 'export' = 대화 내보내기 완료 · 'alert' = 제목 없는 완료 알림 ·
+    #: 'popup' = 자식 글자가 없는 카카오톡 자체 팝업(EVA_Window_Dblclk, v1.2.9)
+    kind: str = "export"
     controls: tuple = ()  # ((클래스, 글자, hwnd), ...)
     confirm_hwnd: int = 0
 
@@ -1479,10 +1529,134 @@ def _normalized(text: str) -> str:
     return re.sub(r"\s*\([a-z]\)$", "", value).strip()
 
 
-def looks_like_export_popup(win: WinInfo, controls=()) -> str:
+def is_window_visible(hwnd: int) -> bool:
+    """창이 화면에 보이는지 — 0x0 트레이·숨김 보조창을 걸러낸다(v1.2.9)."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        return bool(user32.IsWindowVisible(hwnd))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창 표시 여부를 읽지 못했습니다(0x%x): %s", int(hwnd or 0), exc)
+        return False
+
+
+def window_rect(hwnd: int) -> Optional[tuple]:
+    """창 바깥 크기 (너비, 높이) 픽셀. 읽지 못하면 None (v1.2.9)."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        rect = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        return (int(rect.right - rect.left), int(rect.bottom - rect.top))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창 크기를 읽지 못했습니다(0x%x): %s", int(hwnd or 0), exc)
+        return None
+
+
+def window_client_size(hwnd: int) -> Optional[tuple]:
+    """창 안쪽(클라이언트) 크기 (너비, 높이) 픽셀 — 마우스 메시지 좌표는 이 기준이다(v1.2.9)."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        rect = RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return None
+        return (int(rect.right - rect.left), int(rect.bottom - rect.top))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("창 안쪽 크기를 읽지 못했습니다(0x%x): %s", int(hwnd or 0), exc)
+        return None
+
+
+def foreground_window_handle() -> int:
+    """지금 포커스를 잡고 있는 최상위 창 hwnd (없으면 0)."""
+    if not IS_WINDOWS:
+        return 0
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def open_chat_window_hwnds(windows=None) -> set:
+    """지금 열려 있는 카카오톡 채팅방 창 hwnd — 팝업으로 오인해 닫으면 안 되는 창(v1.2.9)."""
+    try:
+        if windows is None:
+            windows = enum_windows()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("채팅방 창 목록을 읽지 못했습니다: %s", exc)
+        return set()
+    found = set()
+    for win in windows or ():
+        if not is_chat_room_window(win):
+            continue
+        title = (win.title or "").strip()
+        # 제목이 '대화 내보내기'/'알림' 인 창은 채팅방이 아니라 팝업이다.
+        if title.lower() in KAKAO_ALERT_TITLES or any(title.startswith(key) for key in EXPORT_POPUP_TITLES):
+            continue
+        found.add(int(win.hwnd or 0))
+    return found
+
+
+def looks_like_custom_popup(win: WinInfo, pairs=(), title: Optional[str] = None, chat_hwnds=None) -> bool:
+    """자식 컨트롤 글자가 비어 있는 카카오톡 자체 팝업(닫아도 되는 창)인지 (v1.2.9).
+
+    카카오톡은 `[폴더열기 | 확인]` 완료 팝업을 EVA_Window_Dblclk 창 안에 **직접 그리는**
+    경우가 있어, 자식 컨트롤에 `확인` 글자가 없다. 그런 팝업이 포커스를 쥐고 있으면
+    다른 방 창으로 포커스가 넘어가지 않아 모든 방 수집이 실패한다.
+
+    잘못된 창을 닫지 않도록 아래를 **모두** 만족해야 True 다.
+      · 카카오톡 창이고, 메인 창(친구목록) 제목이 아니고, `저장` 글자가 없다
+      · 글자 입력칸(RichEdit/Edit)이 없다 — 채팅방 창 제외
+      · 지금 열려 있는 채팅방 창(chat_hwnds)이 아니다 — 수집 대상은 절대 닫지 않는다
+      · 보이는 창이고 너무 작지 않다(0x0 트레이·숨김 보조창 제외)
+      · (제목 없는 EVA_Window_Dblclk 이 지금 포커스를 쥐었거나)
+        또는 (너비 520·높이 360 이하의 작은 대화상자 모양)
+    """
+    try:
+        if not is_kakao_window(win):
+            return False
+        text = (win.title or "").strip() if title is None else str(title or "").strip()
+        if text.lower() in KAKAO_MAIN_TITLES:
+            return False
+        if "저장" in text:
+            return False  # '대화 내용 저장' 대화상자
+        hwnd = int(win.hwnd or 0)
+        if not hwnd:
+            return False
+        body = " ".join(str(item[1] or "") for item in _control_pairs(pairs))
+        if "덮어쓰" in body or "파일 이름" in body:
+            return False
+        if chat_hwnds is None:
+            chat_hwnds = open_chat_window_hwnds()
+        if hwnd in set(chat_hwnds or ()):
+            return False
+        if not is_window_visible(hwnd):
+            return False
+        size = window_rect(hwnd)
+        if not size:
+            return False  # 크기를 모르면 닫지 않는다(안전 우선)
+        width, height = size
+        if width < POPUP_MIN_WIDTH or height < POPUP_MIN_HEIGHT:
+            return False  # 0x0·너무 작은 보조창
+        untitled = not text
+        if (
+            untitled
+            and (win.class_name or "").strip().lower() == KAKAO_POPUP_CLASS
+            and hwnd == foreground_window_handle()
+        ):
+            return True  # 제목 없는 EVA_Window_Dblclk 이 포커스를 쥐고 있다 — 실제로 막고 있던 창
+        return width <= POPUP_MAX_WIDTH and height <= POPUP_MAX_HEIGHT
+    except Exception as exc:  # noqa: BLE001  (팝업 판단이 수집을 막으면 안 된다)
+        log.debug("커스텀 팝업 판단 중 오류(무시): %s", exc)
+        return False
+
+
+def looks_like_export_popup(win: WinInfo, controls=(), chat_hwnds=None) -> str:
     """이 창이 '대화 내보내기' 완료 팝업인지 판단한다.
 
-    돌려주는 값: 'export'(대화 내보내기 완료) · 'alert'(제목 없이 뜬 같은 알림) · ''(아님).
+    돌려주는 값: 'export'(대화 내보내기 완료) · 'alert'(제목 없이 뜬 같은 알림) ·
+    'popup'(자식 글자가 없는 카카오톡 자체 팝업, v1.2.9) · ''(아님).
     방 창(채팅방)·메인 창·저장 대화상자·덮어쓰기 확인·취소할 수 있는 창은 절대 고르지 않는다.
     """
     try:
@@ -1515,6 +1689,11 @@ def looks_like_export_popup(win: WinInfo, controls=()) -> str:
         if has_confirm and (not title or title in KAKAO_ALERT_TITLES):
             if any(key in body for key in EXPORT_POPUP_BODY_KEYS):
                 return "export" if "내보내기" in body else "alert"
+        # v1.2.9: 카카오톡이 직접 그려 자식 글자가 비어 있는 팝업(EVA_Window_Dblclk).
+        #         v1.2.8 까지는 `확인` 버튼 글자가 있어야만 팝업으로 알아봐서 닫지 못했고,
+        #         그 팝업이 포커스를 쥔 채 남아 모든 방이 실패했다.
+        if looks_like_custom_popup(win, pairs=pairs, title=title, chat_hwnds=chat_hwnds):
+            return "popup"
         return ""
     except Exception as exc:  # noqa: BLE001  (팝업 판단이 수집을 막으면 안 된다)
         log.debug("팝업 판단 중 오류(무시): %s", exc)
@@ -1574,10 +1753,11 @@ def find_export_popups(windows=None, controls_of=None) -> list:
         return []
 
     popups = []
+    chat_hwnds = open_chat_window_hwnds(windows)
     for win in windows or ():
         try:
             controls = controls_of(win.hwnd)
-            kind = looks_like_export_popup(win, controls)
+            kind = looks_like_export_popup(win, controls, chat_hwnds=chat_hwnds)
             if not kind:
                 continue
             popups.append(
@@ -1676,6 +1856,35 @@ def press_key_on_popup(popup: KakaoPopup, key: str = "enter") -> bool:
         return False
 
 
+def click_popup_confirm_area(popup: KakaoPopup) -> bool:
+    """팝업 오른쪽 아래([확인] 자리)를 창 메시지로 눌러 본다 (v1.2.9).
+
+    카카오톡이 직접 그린 팝업은 버튼이 자식 컨트롤이 아니라 그림이라 `BM_CLICK` 을 쓸 수 없다.
+    커서를 움직이지 않도록 그 창에만 `WM_LBUTTONDOWN/UP` 을 넣는다.
+    카카오톡 팝업에서 가장 오른쪽 아래 버튼은 `[확인]` 이다(왼쪽은 `[폴더열기]`).
+    """
+    hwnd = popup.hwnd
+    if not hwnd or not IS_WINDOWS:
+        return False
+    size = window_client_size(hwnd) or window_rect(hwnd)
+    if not size:
+        return False
+    width, height = int(size[0]), int(size[1])
+    if width <= 0 or height <= 0:
+        return False
+    x = max(width - 40, 5)
+    y = max(height - 20, 5)
+    point = (y << 16) | (x & 0xFFFF)
+    try:
+        user32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, point)
+        time.sleep(0.05)
+        user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, point)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("팝업 확인 자리 클릭 실패(0x%x): %s", hwnd, exc)
+        return False
+
+
 def close_kakao_popup(popup: KakaoPopup, timeout: float = 0.8) -> str:
     """팝업 하나를 닫는다. 성공한 방법을 돌려주고, 끝까지 못 닫으면 ''."""
     if not popup or not popup.hwnd:
@@ -1686,6 +1895,9 @@ def close_kakao_popup(popup: KakaoPopup, timeout: float = 0.8) -> str:
         return "확인 버튼"
     if post_close_message(popup.hwnd) and wait_window_gone(popup.hwnd, timeout):
         return "WM_CLOSE"
+    # v1.2.9: 자식 글자가 없는 자체 팝업 — 오른쪽 아래 [확인] 자리를 눌러 본다.
+    if popup.kind == "popup" and click_popup_confirm_area(popup) and wait_window_gone(popup.hwnd, timeout):
+        return "확인 영역 클릭"
     if post_key_to_window(popup.hwnd, VK_RETURN) and wait_window_gone(popup.hwnd, timeout):
         return "Enter(메시지)"
     if press_key_on_popup(popup, "enter") and wait_window_gone(popup.hwnd, timeout):
@@ -1731,6 +1943,49 @@ def dismiss_kakao_export_popups(attempts: int = 2, finder=None, closer=None) -> 
     except Exception as exc:  # noqa: BLE001  (팝업 정리가 수집을 막으면 안 된다)
         log.debug("완료 팝업 정리 중 오류(무시하고 계속): %s", exc)
     return closed
+
+
+def foreground_kakao_popup() -> "Optional[KakaoPopup]":
+    """지금 포커스를 잡고 있는 창이 닫아도 되는 카카오톡 팝업이면 그것 (v1.2.9)."""
+    if not IS_WINDOWS:
+        return None
+    hwnd = foreground_window_handle()
+    if not hwnd:
+        return None
+    info = window_info(hwnd)
+    if info is None:
+        return None
+    controls = enum_child_controls(hwnd)
+    kind = looks_like_export_popup(info, controls)
+    if not kind:
+        return None
+    return KakaoPopup(
+        win=info,
+        kind=kind,
+        controls=tuple(_control_pairs(controls)),
+        confirm_hwnd=find_confirm_button(controls),
+    )
+
+
+def close_foreground_kakao_popup(timeout: float = 0.8) -> str:
+    """포커스를 쥐고 있는 카카오톡 팝업을 닫는다 — 포커스 실패 안전망 (v1.2.9).
+
+    `focus_window()` 가 방 창을 앞으로 올리지 못했을 때, 막고 있는 창이 '대화 내보내기'
+    완료 팝업이거나 자식 글자가 없는 자체 팝업(EVA_Window_Dblclk)이면 그 창을 닫는다.
+    채팅방·메인 창이면 아무 것도 하지 않는다. 돌려주는 값: 닫은 방법 또는 ''(팝업 아님·못 닫음).
+    """
+    if not IS_WINDOWS:
+        return ""
+    popup = foreground_kakao_popup()
+    if popup is None:
+        return ""
+    method = close_kakao_popup(popup, timeout=timeout)
+    label = popup.title or "제목 없음"
+    if method:
+        log.info("포커스를 잡고 있던 카카오톡 팝업(%s)을 닫았습니다(%s) — 포커스를 다시 시도합니다.", label, method)
+    else:
+        log.warning("포커스를 잡고 있는 카카오톡 팝업(%s)을 닫지 못했습니다.", label)
+    return method
 
 
 # --------------------------------------------------------------------------------------

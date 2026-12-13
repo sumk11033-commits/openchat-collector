@@ -131,7 +131,7 @@ def rocket_lines(count=17892):
 def test_default_limit_is_unlimited():
     assert C.DEFAULT_CONFIG["max_lines_per_run"] == 0
     assert C.CONFIG_VERSION == 3
-    assert C.VERSION == "1.2.8"
+    assert C.VERSION == "1.2.9"
 
 
 @pytest.mark.parametrize(

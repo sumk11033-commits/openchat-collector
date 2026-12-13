@@ -24,6 +24,17 @@
 
 `python -m pytest tests -q` 로 돌고, `tests/test_pc_agent_flow.py` 가 run_checks() 를
 불러 Windows CI 에서도 함께 검증한다.
+
+v1.2.9 추가 검증 — 자식 글자가 없는 카카오톡 자체 팝업(EVA_Window_Dblclk)
+-----------------------------------------------------------------------
+`[폴더열기 | 확인]` 완료 팝업이 화면에 보이는데도 닫히지 않던 문제. 카카오톡이 팝업을
+창 안에 직접 그려서 자식 컨트롤 글자가 비어 있으면 아래 기준으로 판단·닫기:
+
+  · 제목 없는 EVA_Window_Dblclk 이 **포커스를 쥐고 있으면** 팝업 (`popup`)
+  · 또는 자무 글자 없는 **작은 창**(너비 520·높이 360 이하)
+  · 채팅방(입력칸 있음·열려 있는 방 창)·메인 창·숨긴 창·0x0 보조창은 절대 닫지 않는다
+  · WM_CLOSE 가 안 통하면 오른쪽 아래 [확인] 자리 좌표를 창 메시지로 눌러 본다(커서 안 움직임)
+  · 포커스가 실패할 때마다 포커스를 쥔 카카오톡 팝업이면 그 창을 닫고 다시 시도한다
 """
 from __future__ import annotations
 
@@ -72,6 +83,7 @@ class FakeWindow:
         process: str = "KakaoTalk.exe",
         pid: int = 99,
         visible: bool = True,
+        size=(400, 180),
     ):
         self.hwnd = hwnd
         self.title = title
@@ -80,6 +92,7 @@ class FakeWindow:
         self.process = process
         self.pid = pid
         self.visible = visible
+        self.size = size  # GetWindowRect/GetClientRect 가 돌려줄 (너비, 높이)
         self.alive = True
 
     def as_wininfo(self) -> "C.WinInfo":
@@ -98,14 +111,23 @@ class FakeWindow:
 class FakeUser32:
     """팝업 찾기·닫기에 쓰는 user32 함수만 흉내 낸다. 무슨 창에 무슨 메시지를 보냈는지 남긴다."""
 
-    def __init__(self, windows, foreground=0, accept_foreground=True, obey_close=True, obey_click=True):
+    def __init__(
+        self,
+        windows,
+        foreground=0,
+        accept_foreground=True,
+        obey_close=True,
+        obey_click=True,
+        obey_click_area=True,
+    ):
         self.windows = {win.hwnd: win for win in windows}
         # 자식 컨트롤(버튼)도 글자·클래스로 읽을 수 있게 따로 모아 둔다
         self.children = {child.hwnd: child for win in windows for child in win.children}
         self.foreground = foreground
         self.accept_foreground = accept_foreground
         self.obey_close = obey_close  # False 면 WM_CLOSE/Enter 메시지를 무시하는 고집 센 팝업
-        self.obey_click = obey_click  # False 면 [확인] 클릭을 무시한다
+        self.obey_click = obey_click  # False 면 [확인] 클릭(+BM_CLICK)을 무시한다
+        self.obey_click_area = obey_click_area  # False 면 [확인] 자리 좌표 클릭을 무시한다
         self.sent = []  # SendMessageW
         self.posted = []  # PostMessageW
         self.keys = []  # 전역 키 입력(send_keys)
@@ -155,6 +177,24 @@ class FakeUser32:
         if ptr is not None:
             ptr._obj.value = win.pid if win else 0
         return 11
+
+    def _fill_rect(self, hwnd, ptr):  # noqa: N802
+        win = self.windows.get(int(hwnd or 0))
+        if win is None:
+            return False
+        left, top = 10, 10
+        width, height = int(win.size[0]), int(win.size[1])
+        ptr._obj.left = left
+        ptr._obj.top = top
+        ptr._obj.right = left + width
+        ptr._obj.bottom = top + height
+        return True
+
+    def GetWindowRect(self, hwnd, ptr):  # noqa: N802
+        return self._fill_rect(hwnd, ptr)
+
+    def GetClientRect(self, hwnd, ptr):  # noqa: N802
+        return self._fill_rect(hwnd, ptr)
 
     def EnumWindows(self, callback, lparam):  # noqa: N802
         for hwnd in list(self.windows):
@@ -220,6 +260,9 @@ class FakeUser32:
                 win.alive = False
             elif msg == C.WM_KEYDOWN and wparam == C.VK_RETURN:
                 win.alive = False
+        # v1.2.9: 자식 글자가 없는 팝업은 오른쪽 아래 [확인] 자리 클릭으로 닫힌다
+        if win and self.obey_click_area and msg == C.WM_LBUTTONDOWN:
+            win.alive = False
         return True
 
     def GetDlgItem(self, hwnd, item):  # noqa: N802
@@ -458,6 +501,110 @@ def test_dismiss_without_popups_costs_nothing():
     with fake_windows([room]) as user32:
         assert C.dismiss_kakao_export_popups() == 0
     assert user32.sent == [] and user32.posted == [] and user32.keys == []
+
+
+# --------------------------------------------------------------------------------------
+# 3-b) 자식 글자가 없는 카카오톡 자체 팝업 (v1.2.9)
+# --------------------------------------------------------------------------------------
+def custom_popup(hwnd=1250, title="", size=(320, 150), **kwargs):
+    """카카오톡이 직접 그린 팝업 — 자식 컨트롤(버튼 글자)이 하나도 없다."""
+    return FakeWindow(hwnd, title, [], size=size, **kwargs)
+
+
+def test_detects_custom_popup_holding_foreground_without_child_text():
+    popup = custom_popup(1250)
+    with fake_windows([popup], foreground=popup.hwnd):
+        kind = C.looks_like_export_popup(popup.as_wininfo(), popup.controls())
+    assert kind == "popup", kind
+
+
+def test_detects_small_dialog_without_child_text_even_if_not_foreground():
+    popup = custom_popup(1260, "알림", size=(300, 140))
+    with fake_windows([popup], foreground=0):
+        assert C.looks_like_export_popup(popup.as_wininfo(), popup.controls()) == "popup"
+
+
+def test_custom_popup_never_matches_chat_rooms_main_or_hidden_windows():
+    room = room_window()  # 글자 입력칸이 있는 채팅방
+    no_input_room = FakeWindow(1300, "피클 오픈채팅 (3)", [], size=(300, 140))  # 입력칸을 못 읽은 방
+    main = FakeWindow(1400, "카카오톡", [], size=(900, 700))
+    hidden = FakeWindow(1500, "", [], visible=False, size=(320, 150))
+    tiny = FakeWindow(1600, "", [], size=(0, 0))
+    windows = [room, no_input_room, main, hidden, tiny]
+    with fake_windows(windows, foreground=main.hwnd):
+        kinds = [C.looks_like_export_popup(w.as_wininfo(), w.controls()) for w in windows]
+    assert kinds == ["", "", "", "", ""], kinds
+
+
+def test_custom_popup_never_matches_big_untitled_window_without_focus():
+    big = FakeWindow(1700, "", [], size=(900, 700))
+    with fake_windows([big], foreground=0):
+        assert C.looks_like_export_popup(big.as_wininfo(), big.controls()) == ""
+
+
+def test_close_custom_popup_uses_wm_close():
+    popup = custom_popup(1270)
+    with fake_windows([popup]):
+        method = C.close_kakao_popup(C.KakaoPopup(win=popup.as_wininfo(), kind="popup"), timeout=0.1)
+    assert method == "WM_CLOSE", method
+    assert popup.alive is False
+
+
+def test_close_custom_popup_clicks_confirm_area_when_wm_close_ignored():
+    popup = custom_popup(1280)
+    with fake_windows([popup], obey_close=False) as user32:
+        method = C.close_kakao_popup(C.KakaoPopup(win=popup.as_wininfo(), kind="popup"), timeout=0.1)
+    assert method == "확인 영역 클릭", method
+    assert popup.alive is False
+    assert any(msg == C.WM_LBUTTONDOWN for _hwnd, msg in user32.posted), user32.posted
+    assert user32.keys == [], user32.keys  # 커서·글로벌 키는 쓰지 않는다
+
+
+def test_dismiss_closes_foreground_custom_popup_and_keeps_room():
+    popup = custom_popup(1290)
+    room = room_window()
+    with fake_windows([popup, room], foreground=popup.hwnd) as user32:
+        closed = C.dismiss_kakao_export_popups()
+    assert closed == 1, closed
+    assert popup.alive is False and room.alive is True
+    touched = {hwnd for hwnd, _msg in user32.sent + user32.posted}
+    assert not touched & {room.hwnd, room.hwnd + 1, room.hwnd + 2}, touched
+
+
+def test_close_foreground_kakao_popup_leaves_chat_room_alone():
+    room = room_window(1234)
+    with fake_windows([room], foreground=room.hwnd) as user32:
+        assert C.close_foreground_kakao_popup() == ""
+    assert room.alive is True
+    assert user32.sent == [] and user32.posted == []
+
+
+def test_focus_window_closes_foreground_custom_popup_and_retries():
+    """포커스 실패의 원인이 자체 팝업이면 그 창을 닫고 다시 시도해 결국 포커스를 잡는다."""
+    room = room_window(1234)
+    popup = custom_popup(1300)
+    events = []
+
+    def fake_dismiss(*args, **kwargs):
+        events.append("dismiss")
+        return 0  # 팝업 찾기가 이 창을 놓쳤어도 안전망이 닫는다
+
+    def make_focus_once(user32):
+        def fake_focus_once(hwnd, settle=0.6):
+            events.append("focus_once")
+            if popup.alive:
+                return False  # 팝업이 포커스를 쥐고 있으면 안 된다
+            user32.foreground = hwnd
+            return True
+
+        return fake_focus_once
+
+    with fake_windows([room, popup], foreground=popup.hwnd) as user32:
+        with patched(dismiss_kakao_export_popups=fake_dismiss, _focus_once=make_focus_once(user32)):
+            assert C.focus_window(room.hwnd) is True
+        assert popup.alive is False
+        assert room.alive is True
+        assert events == ["dismiss", "focus_once", "dismiss", "focus_once"], events
 
 
 # --------------------------------------------------------------------------------------
@@ -791,7 +938,7 @@ def test_confirm_overwrite_ignores_other_programs_dialog():
 # 6) 버전
 # --------------------------------------------------------------------------------------
 def test_version_is_1_2_6():
-    assert C.VERSION == "1.2.8"
+    assert C.VERSION == "1.2.9"
 
 
 # --------------------------------------------------------------------------------------
@@ -813,6 +960,15 @@ _CHECK_FUNCTIONS = [
     test_dismiss_retries_when_popup_stays,
     test_dismiss_survives_errors,
     test_dismiss_without_popups_costs_nothing,
+    test_detects_custom_popup_holding_foreground_without_child_text,
+    test_detects_small_dialog_without_child_text_even_if_not_foreground,
+    test_custom_popup_never_matches_chat_rooms_main_or_hidden_windows,
+    test_custom_popup_never_matches_big_untitled_window_without_focus,
+    test_close_custom_popup_uses_wm_close,
+    test_close_custom_popup_clicks_confirm_area_when_wm_close_ignored,
+    test_dismiss_closes_foreground_custom_popup_and_keeps_room,
+    test_close_foreground_kakao_popup_leaves_chat_room_alone,
+    test_focus_window_closes_foreground_custom_popup_and_retries,
     test_run_once_dismisses_popups_before_rooms,
     test_focus_window_dismisses_popup_before_giving_up,
     test_focus_window_succeeds_when_popup_dismissal_brings_room_forward,
