@@ -148,14 +148,27 @@ globalThis.URL = class {
 function makeDB() {
   var rows = [];
   var nextId = 1;
+  // D1 이 세는 '행 쓰기'를 흉내 낸다: INSERT 문을 몇 번 실행했는지(insertCalls),
+  // 그중 실제로 새 행이 들어간 수(rowsWritten).
+  var stats = { insertCalls: 0, rowsWritten: 0 };
   function insert(sql, args) {
     if (!/INSERT OR IGNORE INTO messages/i.test(sql)) throw new Error('unexpected insert sql: ' + sql);
+    stats.insertCalls++;
     var room = args[0], hash = args[1], content = args[2], at = args[3];
     for (var i = 0; i < rows.length; i++) if (rows[i].line_hash === hash) return 0;
+    stats.rowsWritten++;
     rows.push({ id: nextId++, room: room, line_hash: hash, content: content, collected_at: at });
     return 1;
   }
   function select(sql, args) {
+    // v1.1.0: 받은 해시 중 이미 저장된 것만 읽기
+    if (/line_hash IN \(/i.test(sql)) {
+      var want = {};
+      args.forEach(function (h) { want[h] = true; });
+      return {
+        results: rows.filter(function (r) { return want[r.line_hash]; }).map(function (r) { return { line_hash: r.line_hash }; }),
+      };
+    }
     if (/GROUP BY room/.test(sql)) {
       var map = {};
       rows.forEach(function (r) {
@@ -186,6 +199,7 @@ function makeDB() {
   }
   return {
     rows: rows,
+    stats: stats,
     prepare: function (sql) {
       var st = {
         sql: sql, args: [],
@@ -240,9 +254,16 @@ async function run() {
   j = await r.json();
   check('POST /ingest 3줄 → inserted 3', r.status === 200 && j.ok && j.received === 3 && j.inserted === 3, j);
 
+  var callsBefore = DB.stats.insertCalls;
+  var writtenBefore = DB.stats.rowsWritten;
   r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'r1', lines: lines }) }), env);
   j = await r.json();
   check('같은 줄 재전송 → inserted 0 (중복 차단)', j.inserted === 0 && j.unique === 3, j);
+  check(
+    '같은 줄 재전송 → D1 INSERT 실행 0회 (쓰기 한도 방지)',
+    DB.stats.insertCalls === callsBefore && DB.stats.rowsWritten === writtenBefore && j.skipped_existing === 3,
+    { insertCalls: DB.stats.insertCalls - callsBefore, skipped_existing: j.skipped_existing }
+  );
 
   r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'r2', lines: lines }) }), env);
   j = await r.json();
@@ -269,6 +290,47 @@ async function run() {
   r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'big', lines: many }) }), env);
   j = await r.json();
   check('130줄 배치(40개씩 batch) → inserted 130', j.inserted === 130, { inserted: j.inserted, rows: DB.rows.length });
+
+  // v1.1.0: PC 가 방 전체 대화를 다시 올려도 이미 있는 줄은 D1 에 쓰지 않고, 뒤에 붙은 새 줄만 저장
+  var base = ['앵커 1', '앵커 2', '앵커 3'];
+  await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: base }) }), env);
+
+  callsBefore = DB.stats.insertCalls;
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: base.concat(['앵커 4']) }) }), env);
+  j = await r.json();
+  check(
+    '기존 대화 + 새 줄 1개 → INSERT 1회(새 줄만)',
+    j.inserted === 1 && j.skipped_existing === 3 && DB.stats.insertCalls - callsBefore === 1,
+    { inserted: j.inserted, skipped_existing: j.skipped_existing, insertCalls: DB.stats.insertCalls - callsBefore }
+  );
+
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: base.concat(['앵커 4', '앵커 5']) }) }), env);
+  j = await r.json();
+  check('이미 보낸 새 줄까지 다시 보내면 그것도 쓰지 않음', j.inserted === 1 && j.skipped_existing === 4, j);
+
+  // 기준점(마지막 저장 줄)이 창에 없게 앞부분이 잘린 경우: 그래도 있는 줄은 읽기로 걸러 쓰지 않는다
+  callsBefore = DB.stats.insertCalls;
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: ['앵커 1', '앵커 9'] }) }), env);
+  j = await r.json();
+  check(
+    '기준점이 없는 창(앞이 잘림) → 있는 줄은 건너뛰고 새 줄만 INSERT 1회',
+    j.inserted === 1 && j.skipped_existing === 1 && DB.stats.insertCalls - callsBefore === 1,
+    { inserted: j.inserted, skipped_existing: j.skipped_existing, insertCalls: DB.stats.insertCalls - callsBefore }
+  );
+
+  callsBefore = DB.stats.insertCalls;
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: base.concat(['앵커 4', '앵커 5', '앵커 9']) }) }), env);
+  j = await r.json();
+  check(
+    '방 전체 재전송(앞에 새 줄 없음) → INSERT 0회',
+    j.inserted === 0 && j.skipped_existing === 6 && DB.stats.insertCalls === callsBefore,
+    { inserted: j.inserted, insertCalls: DB.stats.insertCalls - callsBefore }
+  );
+
+  // 같은 말이 반복되는 방에서 새 줄이 그 사이에 꼈을 때도 빠뜨리지 않는다
+  r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: JSON.stringify({ room: 'anchor', lines: ['앵커 1', '사이에 낀 새 줄', '앵커 2', '앵커 3'] }) }), env);
+  j = await r.json();
+  check('반복되는 줄 사이에 낀 새 줄 → inserted 1', j.inserted === 1 && j.skipped_existing === 3, j);
 
   r = await __worker.fetch(makeRequest('https://x.workers.dev/ingest', { method: 'POST', headers: auth, body: 'not-json' }), env);
   check('잘못된 JSON → 400', r.status === 400, r.status);

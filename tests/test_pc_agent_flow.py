@@ -461,7 +461,7 @@ _up_fake = _update_mod.FakeHTTP()
 sys.modules["requests"] = _up_fake
 _saved_last_check = C._last_update_check
 
-check("버전 1.2.4", C.VERSION == "1.2.4", C.VERSION)
+check("버전 1.2.6", C.VERSION == "1.2.6", C.VERSION)
 _hint_line = f"다음 수집: {C.next_run_text(30)} (약 30분 뒤) — 창을 닫지 마세요. {C.CONSOLE_UPDATE_HINT}"
 check("대기 안내 줄에 u/restart 안내 포함", "'u' 또는 'restart'" in _hint_line and "Enter" in _hint_line, _hint_line)
 

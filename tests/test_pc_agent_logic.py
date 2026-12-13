@@ -70,6 +70,16 @@ check("앞부분 잘림 → 지점 재탐색", new == ["줄 10"] and why == "지
 new, why = C.pick_new_lines(["전혀", "다른", "대화"], st)
 check("앵커 없음 → 전체 재전송", new == ["전혀", "다른", "대화"], why)
 
+# v1.2.5: 저장 창이 2000줄 너머로 밀려도 지점을 찾아 새 줄만 보낸다(대화 전체 재전송 방지)
+long_lines = [f"긴 줄 {i}" for i in range(5000)]
+long_state = {"line_count": len(long_lines), "last_hash": C.line_hash(long_lines[-1])}
+shifted = long_lines[2500:] + ["새로 온 줄"]
+new, why = C.pick_new_lines(shifted, long_state)
+check("2000줄 넘게 밀린 창 → 지점 재탐색으로 새 줄 1개만", new == ["새로 온 줄"] and why == "지점 재탐색", (len(new), why))
+# 목록으로 적은 제외 키워드도 문자열과 같이 동작한다(v1.2.5)
+check("키워드 목록 표기 허용", C.parse_room_keywords(["오정연", "나와의 채팅"]) == ["오정연", "나와의 채팅"], C.parse_room_keywords(["오정연", "나와의 채팅"]))
+check("목록 제외 키워드로 방 제외", C.is_excluded_room("오정연(충일 97)", ["오정연"]) is True, C.is_excluded_room("오정연(충일 97)", ["오정연"]))
+
 # --- 설정·상태 파일
 with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
@@ -90,6 +100,18 @@ with tempfile.TemporaryDirectory() as tmp:
     path = C.save_config(cfg, tmp / "config.json")
     loaded = C.load_config(path)
     check("config 저장·읽기 왕복", loaded["room_title_keyword"] == "서충주" and loaded["interval_minutes"] == 10)
+
+    # v1.2.5: 목록으로 적은 키워드도 불러올 때 쉼표 문자열로 바뀐다
+    listed = json.loads(path.read_text(encoding="utf-8"))
+    listed["exclude_room_keywords"] = ["오정연", "나와의 채팅"]
+    listed_path = tmp / "config-list.json"
+    listed_path.write_text(json.dumps(listed, ensure_ascii=False), encoding="utf-8")
+    loaded_list = C.load_config(listed_path)
+    check(
+        "config 목록 키워드 → 쉼표 문자열",
+        loaded_list["exclude_room_keywords"] == "오정연,나와의 채팅" and C.is_excluded_room("오정연(충일 97)", loaded_list["exclude_room_keywords"]),
+        loaded_list["exclude_room_keywords"],
+    )
 
     state = C.load_state(loaded)
     state["rooms"]["서충주"] = {"line_count": 3, "last_hash": "abc", "total_sent": 3}

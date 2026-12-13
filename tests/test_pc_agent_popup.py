@@ -19,6 +19,8 @@
   · 무중단 — 못 닫아도 예외 없이 0 을 돌려주고 수집은 계속한다.
   · 붙이는 자리 — 수집 회차 시작, 방 창 포커스 직전·실패 뒤, 저장이 끝난 직후에 정리한다.
   · 개인 방 제외 — config.json 의 exclude_room_keywords(예: "김지훈")로 '나와의 채팅'을 뺄 수 있다.
+  · 덮어쓰기 확인 창 — 저장 전에 예전 .txt 를 .prev 로 치우고(성공하면 삭제·실패하면 복구),
+    그래도 뜨면 '예(Y)' 를 자동으로 누른다. 다른 프로그램의 확인 창은 누르지 않는다 (v1.2.6).
 
 `python -m pytest tests -q` 로 돌고, `tests/test_pc_agent_flow.py` 가 run_checks() 를
 불러 Windows CI 에서도 함께 검증한다.
@@ -607,10 +609,189 @@ def test_config_default_has_exclude_room_keywords():
 
 
 # --------------------------------------------------------------------------------------
+# 5-b) '이(가) 이미 있습니다 — 바꾸시겠습니까?' 확인 창 (v1.2.6)
+# --------------------------------------------------------------------------------------
+def test_stash_existing_export_moves_file_aside():
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "방.txt"
+        target.write_text("예전 대화\n", encoding="utf-8")
+        backup = C.stash_existing_export(target)
+        assert backup == Path(tmp) / "방.txt.prev", backup
+        assert not target.exists()
+        assert backup.read_text(encoding="utf-8") == "예전 대화\n"
+        # 파일이 없으면 아무 것도 하지 않는다
+        assert C.stash_existing_export(target) is None
+        # 실패했을 때는 되돌린다
+        assert C.restore_stashed_export(backup, target) is True
+        assert target.read_text(encoding="utf-8") == "예전 대화\n" and not backup.exists()
+
+
+def _export_chat_with(tmp, *, press, wait_ready, overwrite_confirm=False):
+    """가짜 대화상자로 export_chat 한 번 돌린다 (테스트 공통 준비)."""
+    seen = {}
+
+    class FakeDialog:
+        class _Info:
+            handle = 4242
+
+        element_info = _Info()
+
+    export_dir = Path(tmp) / "exports"
+    export_dir.mkdir()
+    target = export_dir / "테스트방.txt"
+    target.write_text("예전 대화\n", encoding="utf-8")
+
+    def fake_set_path(dialog, path):
+        seen["파일 이름 칸 입력 때 남아 있나"] = Path(path).exists()
+        return "edit"
+
+    def fake_press(dialog):
+        seen["저장 버튼 누를 때 남아 있나"] = target.exists()
+        return press(dialog, target)
+
+    cfg = {
+        "room_name": "",
+        "export_dir": str(export_dir),
+        "save_dialog_timeout_seconds": 1,
+        "overwrite_confirm": overwrite_confirm,
+    }
+    room = room_window()
+    with patched(
+        IS_WINDOWS=True,
+        focus_window=lambda hwnd, *a, **k: True,
+        _load_pywinauto=lambda: (object(), lambda *a, **k: None),
+        wait_for_save_dialog=lambda *a, **k: FakeDialog(),
+        set_save_path=fake_set_path,
+        press_save=fake_press,
+        wait_file_ready=lambda *a, **k: wait_ready(target),
+        confirm_overwrite=lambda *a, **k: False,
+        list_kakao_windows=lambda: [room.as_wininfo()],
+        dismiss_kakao_export_popups=lambda attempts=2: 0,
+    ):
+        try:
+            C.export_chat(cfg, room.as_wininfo(), room_label="테스트방")
+        finally:
+            pass
+    return target, export_dir, seen
+
+
+def test_export_chat_leaves_no_old_file_for_save_dialog():
+    """저장 버튼을 누를 때 같은 이름 파일이 없어야 '이미 있습니다' 창이 뜨지 않는다."""
+
+    def press(dialog, target):
+        target.write_text("새 대화\n", encoding="utf-8")
+        return "bm_click"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target, export_dir, seen = _export_chat_with(tmp, press=press, wait_ready=lambda t: True)
+        assert seen["파일 이름 칸 입력 때 남아 있나"] is False, seen
+        assert seen["저장 버튼 누를 때 남아 있나"] is False, seen
+        assert target.read_text(encoding="utf-8") == "새 대화\n"
+        assert not (export_dir / "테스트방.txt.prev").exists()
+
+
+def test_export_chat_restores_previous_file_when_save_fails():
+    """저장이 끝나지 않으면 치워 둔 예전 파일을 되돌려 둔다."""
+
+    def press(dialog, target):
+        return "bm_click"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            _export_chat_with(tmp, press=press, wait_ready=lambda t: False)
+            raise AssertionError("저장이 실패했는데 예외가 없습니다")
+        except TimeoutError:
+            pass
+        export_dir = Path(tmp) / "exports"
+        target = export_dir / "테스트방.txt"
+        assert target.read_text(encoding="utf-8") == "예전 대화\n"
+        assert not (export_dir / "테스트방.txt.prev").exists()
+
+
+def test_confirm_overwrite_clicks_yes_on_save_as_confirm():
+    clicked = []
+
+    class FakeText:
+        def __init__(self, hwnd, text):
+            self.hwnd = hwnd
+            self.text = text
+
+        def window_text(self):
+            return self.text
+
+    class FakeButton:
+        def exists(self, timeout=0.3):
+            return True
+
+        def click_input(self):
+            clicked.append("yes")
+
+    class FakeConfirm:
+        class _Info:
+            handle = 777
+            process_id = 99
+
+        element_info = _Info()
+
+        def window_text(self):
+            return "다른 이름으로 저장 확인"
+
+        def children(self):
+            return [FakeText(778, "예(Y)"), FakeText(779, "아니요(N)"), FakeText(780, "파일 이름 '테스트방.txt'이(가) 이미 있습니다. 바꾸시겠습니까?")]
+
+        def child_window(self, **spec):
+            label = str(spec.get("title_re") or spec.get("title") or "")
+            if "예" in label or "Yes" in label:
+                return FakeButton()
+            raise RuntimeError("없음")
+
+        def set_focus(self):
+            pass
+
+    with patched(
+        _visible_dialogs=lambda Desktop, exclude_hwnd=None, class_name=None: [FakeConfirm()],
+        _load_pywinauto=lambda: (object(), lambda *a, **k: None),
+        user32=FakeUser32([]),
+    ):
+        assert C.confirm_overwrite(object(), {99}, skip_hwnd=4242, timeout=1.0) is True
+    assert clicked == ["yes"], clicked
+
+
+def test_confirm_overwrite_ignores_other_programs_dialog():
+    """카카오톡 것이 아닌 다른 프로그램의 '이미 있습니다' 창은 누르지 않는다."""
+
+    class ForeignDialog:
+        class _Info:
+            handle = 888
+            process_id = 555
+
+        element_info = _Info()
+
+        def window_text(self):
+            return "다른 이름으로 저장 확인"
+
+        def children(self):
+            return [FakeText(889, "이미 있습니다.")]
+
+        def child_window(self, **spec):
+            raise RuntimeError("없음")
+
+        def set_focus(self):
+            pass
+
+    with patched(
+        _visible_dialogs=lambda Desktop, exclude_hwnd=None, class_name=None: [ForeignDialog()],
+        _load_pywinauto=lambda: (object(), lambda *a, **k: None),
+        user32=FakeUser32([]),
+    ):
+        assert C.confirm_overwrite(object(), {99}, skip_hwnd=4242, timeout=0.6) is False
+
+
+# --------------------------------------------------------------------------------------
 # 6) 버전
 # --------------------------------------------------------------------------------------
-def test_version_is_1_2_4():
-    assert C.VERSION == "1.2.4"
+def test_version_is_1_2_6():
+    assert C.VERSION == "1.2.6"
 
 
 # --------------------------------------------------------------------------------------
@@ -636,9 +817,14 @@ _CHECK_FUNCTIONS = [
     test_focus_window_dismisses_popup_before_giving_up,
     test_focus_window_succeeds_when_popup_dismissal_brings_room_forward,
     test_export_chat_dismisses_popup_after_save,
+    test_stash_existing_export_moves_file_aside,
+    test_export_chat_leaves_no_old_file_for_save_dialog,
+    test_export_chat_restores_previous_file_when_save_fails,
+    test_confirm_overwrite_clicks_yes_on_save_as_confirm,
+    test_confirm_overwrite_ignores_other_programs_dialog,
     test_exclude_room_keywords_skips_my_own_room,
     test_config_default_has_exclude_room_keywords,
-    test_version_is_1_2_4,
+    test_version_is_1_2_6,
 ]
 
 

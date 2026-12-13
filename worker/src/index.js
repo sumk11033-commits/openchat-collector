@@ -7,17 +7,27 @@
  *   GET  /messages       Authorization: Bearer ...  ?room=&since_id=0&limit=200
  *   GET  /stats          Authorization: Bearer ...  방별 개수·최근 수집 시각
  *
- * 중복 방지: room + "\n" + line 을 SHA-256 으로 해시해서 line_hash UNIQUE 에 INSERT OR IGNORE.
- * 같은 줄을 몇 번을 다시 보내도 한 번만 저장됩니다.
+ * 중복 방지 (v1.1.0 — D1 일일 쓰기 한도 방지)
+ *   PC 는 30분마다 방 전체 대화(수천 줄)를 다시 올릴 수 있습니다. 그때마다
+ *   INSERT OR IGNORE 로 전 줄을 쓰면 이미 있는 줄까지 D1 '행 쓰기'로 세어져
+ *   무료 한도(10만 행/일)가 금방 바닥납니다. 그래서 저장 전에 먼저 확인합니다.
+ *     ① 받은 줄의 해시를 모아, DB 에 이미 있는 해시를 SELECT(읽기)로 먼저 찾는다.
+ *     ② 남은 '진짜 새 줄'만 INSERT 한다. (기존 대화 재전송 시 쓰기 0행)
+ *   줄 자체의 중복은 line_hash UNIQUE 가 계속 막아 줍니다.
+ *
+ *   '최근 지점 이후만' 방식으로 줄이면, 같은 말(예: "ㅋㅋ")이 반복되는 방에서
+ *   새 줄이 그 사이에 끼어 있을 때 조용히 빠질 수 있어 택하지 않았습니다.
+ *   읽기는 무료 한도(5백만 행/일)에 크게 못 미치고, 쓰기는 정확히 0 이 됩니다.
  */
 
 const SERVICE = 'openchat-collector';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 const MAX_ROOM_LEN = 200;
 const MAX_LINE_LEN = 8000;
 const MAX_LINES_PER_REQUEST = 2000;
 const D1_BATCH_SIZE = 40; // D1 batch 한 번에 넣는 statement 수
+const D1_MAX_PARAMS = 90; // D1 은 쿼리 하나에 바인딩 파라미터 100개까지 (여유를 둔다)
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 1000;
 
@@ -79,6 +89,29 @@ function intParam(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+/** 주어진 해시 중 DB 에 이미 있는 것만 Set 으로. 읽기만 하고 쓰지는 않는다. */
+async function storedHashes(env, hashes) {
+  const found = new Set();
+  for (let i = 0; i < hashes.length; i += D1_MAX_PARAMS) {
+    const chunk = hashes.slice(i, i + D1_MAX_PARAMS);
+    const placeholders = chunk.map(() => '?').join(',');
+    const { results } = await env.DB.prepare(
+      `SELECT line_hash FROM messages WHERE line_hash IN (${placeholders})`
+    )
+      .bind(...chunk)
+      .all();
+    for (const row of results || []) {
+      if (row && row.line_hash) found.add(row.line_hash);
+    }
+  }
+  return found;
+}
+
+function isConstraintError(error) {
+  const text = String((error && error.message) || error || '');
+  return /UNIQUE constraint failed/i.test(text);
+}
+
 /** POST /ingest */
 async function handleIngest(request, env) {
   let body;
@@ -108,7 +141,7 @@ async function handleIngest(request, env) {
     lines.push(line);
   }
   if (lines.length === 0) {
-    return json({ ok: true, received: rawLines.length, unique: 0, inserted: 0 });
+    return json({ ok: true, received: rawLines.length, unique: 0, inserted: 0, skipped_existing: 0 });
   }
 
   const now = new Date().toISOString();
@@ -121,21 +154,45 @@ async function handleIngest(request, env) {
     rows.push({ hash, line });
   }
 
+  // ① 받은 줄 중 DB 에 이미 있는 해시를 읽기로 먼저 걸러낸다.
+  //    (기존 대화를 다시 올려도 이 단계에서 전부 걸러져 D1 에 쓰지 않는다)
+  const alreadyStored = await storedHashes(env, rows.map((row) => row.hash));
+  const newRows = rows.filter((row) => !alreadyStored.has(row.hash));
+
+  // ② 진짜 새 줄만 INSERT. 경합이 나도 UNIQUE 가 막도록 OR IGNORE 는 그대로 둔다.
   let inserted = 0;
-  for (let i = 0; i < rows.length; i += D1_BATCH_SIZE) {
-    const slice = rows.slice(i, i + D1_BATCH_SIZE);
+  let raced = 0;
+  for (let i = 0; i < newRows.length; i += D1_BATCH_SIZE) {
+    const slice = newRows.slice(i, i + D1_BATCH_SIZE);
     const statements = slice.map((row) =>
       env.DB.prepare(
         'INSERT OR IGNORE INTO messages (room, line_hash, content, collected_at) VALUES (?, ?, ?, ?)'
       ).bind(room, row.hash, row.line, now)
     );
-    const results = await env.DB.batch(statements);
+    let results;
+    try {
+      results = await env.DB.batch(statements);
+    } catch (error) {
+      // 같은 줄이 동시에 들어와 UNIQUE 에 걸린 경우: 이미 저장된 것이므로 실패로 보지 않는다.
+      if (!isConstraintError(error)) throw error;
+      raced += slice.length;
+      continue;
+    }
     for (const result of results) {
       inserted += (result && result.meta && result.meta.changes) || 0;
     }
   }
 
-  return json({ ok: true, received: rawLines.length, unique: rows.length, inserted, room, collected_at: now });
+  return json({
+    ok: true,
+    received: rawLines.length,
+    unique: rows.length,
+    inserted,
+    skipped_existing: rows.length - newRows.length,
+    ...(raced ? { raced } : {}),
+    room,
+    collected_at: now,
+  });
 }
 
 /** GET /messages */

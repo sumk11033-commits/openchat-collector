@@ -1,11 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 r"""
-오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.4
+오픈카톡 수집기 — PC(Windows) 에이전트  v1.2.6
 ==================================================
 
 카카오톡 PC 창에서 지정한 오픈채팅방을 찾아  Ctrl+S  ("대화 내용 저장")로 대화를 텍스트로
 저장하고, 지난번에 보낸 지점 이후에 새로 생긴 줄만 Cloudflare Worker(/ingest)로 보냅니다.
+
+'이미 있습니다 — 바꾸시겠습니까?' 확인 창 없애기 (v1.2.6)
+----------------------------------------------------
+  · 같은 이름의 `.txt` 가 남아 있으면 Windows 저장 대화상자가
+    `"…파일이(가) 이미 있습니다. 바꾸시겠습니까? [예(Y)] [아니요(N)]"` 를 띄우고,
+    이 창이 뜬 채로 수집이 멈춥니다(다음 방까지 전부 실패).
+  · 이제 저장 버튼을 누르기 전에 **예전 파일을 `…txt.prev` 로 옆으로 치워**
+    그 확인 창 자체가 뜨지 않게 합니다. 저장이 끝나면 `.prev` 는 지우고,
+    저장이 실패하면 **예전 파일을 되돌려** 둡니다.
+  · 그래도 창이 뜨면(파일을 치우지 못한 경우) `예(Y)` 를 자동으로 누릅니다 —
+    버튼 클릭 → `Alt+Y` → `Enter` 순서.
+
+은근한 중복 재전송 줄이기 (v1.2.5)
+----------------------------------
+  · 지난번에 보낸 지점(마지막 줄)을 파일의 **앞부분 어디까지도** 다시 찾아봅니다.
+    (v1.2.4 이하: 마지막 2000줄만 뒤졌음) 카카오톡 대화가 아주 많은 방에서 저장 창이
+    앞으로 밀리면 지점을 못 찾고 **매 회차 대화 전체를 다시 올려** 버렸고, 이것이
+    Cloudflare D1 의 '하루 쓰기 10만 행' 한도를 넘게 만드는 원인이었습니다.
+  · Worker(v1.1.0)도 이미 저장된 줄은 D1 에 쓰지 않고, 뒤에 붙은 새 줄만 저장합니다.
+  · 개인 방(`오정연(충일 97)` 같은 1:1 · '나와의 채팅')은 config.json 의
+    `exclude_room_keywords` 로 빼둘 수 있습니다. 목록(`["오정연"]`)으로 써도 됩니다.
 
 대화 내보내기 완료 팝업 자동 닫기 (v1.2.4)
 ------------------------------------------
@@ -111,7 +132,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "OpenChatCollector"
-VERSION = "1.2.4"
+VERSION = "1.2.6"
 IS_WINDOWS = os.name == "nt"
 
 # 창 상태·포커스 관련 상수 (Windows 가 아니어도 이름은 있어야 테스트·검증이 쉽다)
@@ -128,6 +149,8 @@ WM_CLOSE = 0x0010
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 BM_CLICK = 0x00F5
+# 대화상자 표준 버튼 ID — '다른 이름으로 저장 확인'의 '예'는 ID 6 이다(v1.2.6)
+DLG_IDYES = 6
 
 # 카카오톡 메인 창 제목(방 창과 구분하기 위해 제외)
 KAKAO_MAIN_TITLES = {"카카오톡", "kakaotalk", "kakaotalk pc", "친구", "채팅"}
@@ -251,6 +274,10 @@ def load_config(path: Optional[Path] = None) -> Optional[dict]:
     cfg.update({k: v for k, v in raw.items() if v is not None})
     # 손으로 고친 config.json 의 worker_url 끝에 '/' 가 남아 있어도 /ingest 가 깨지지 않게
     cfg["worker_url"] = normalize_worker_url(str(cfg.get("worker_url") or ""))
+    # 키워드를 목록으로 적은 경우(`["오정연"]`)도 문자열 목록으로 받아 준다(v1.2.5)
+    for key in ("room_title_keyword", "exclude_room_keywords"):
+        if isinstance(cfg.get(key), (list, tuple, set)):
+            cfg[key] = ",".join(str(item) for item in cfg[key] if item is not None)
     return apply_config_migrations(cfg, raw)
 
 
@@ -625,7 +652,10 @@ def parse_room_keywords(value) -> list:
     """방 제목 키워드 여러 개를 목록으로: '피클, 뮤즈,AI로 돈' → ['피클', '뮤즈', 'AI로 돈'].
 
     빈토막과 '*' 는 버리고, 같은 키워드(대소문자 무시)는 한 번만 남긴다(적은 순서는 그대로).
+    config.json 에 목록으로 적어도(`["오정연", "나와의 채팅"]`) 같은 결과가 나온다(v1.2.5).
     """
+    if isinstance(value, (list, tuple, set)):
+        value = ",".join(str(item) for item in value if item is not None)
     out: list = []
     seen = set()
     for part in re.split(r"[,;\n]+", str(value or "")):
@@ -1152,32 +1182,57 @@ def press_save(dlg) -> str:
 
 
 def confirm_overwrite(Desktop, kakao_pids: set, skip_hwnd: int, timeout: float = 8.0) -> bool:
-    """'이미 같은 이름의 파일이 있습니다. 덮어쓰시겠습니까?' → 예."""
+    """`…파일이(가) 이미 있습니다. 바꾸시겠습니까?` → 예 (v1.2.6에서 한 단계 보강).
+
+    v1.2.6 부터는 저장 전에 예전 파일을 옆으로 치우므로(`stash_existing_export`)
+    이 창은 보통 뜨지 않는다. 그래도 뜨는 경우(파일을 치우지 못했거나 카카오톡이 늦게
+    물어보는 경우)를 위해 남겨 둔다. 누르는 순서:
+      ① 창의 표준 '예' 버튼(ID 6)을 BM_CLICK — 마우스를 움직이지 않는다
+      ② 버튼 글자로 찾아 클릭 (`예(Y)` `예(&Y)` `Yes`)
+      ③ Alt+Y, 그것도 안 되면 Enter
+    """
     _, send_keys = _load_pywinauto()
     deadline = time.time() + timeout
     while time.time() < deadline:
         for win in _visible_dialogs(Desktop, exclude_hwnd=skip_hwnd):
             try:
-                if kakao_pids and win.element_info.process_id not in kakao_pids:
-                    continue
+                pid = int(win.element_info.process_id or 0)
                 texts = [win.window_text() or ""]
                 try:
                     texts += [child.window_text() or "" for child in win.children()]
                 except Exception:  # noqa: BLE001
                     pass
                 blob = " ".join(texts)
-                if not (
-                    "덮어쓰" in blob
-                    or "덮어쓰시겠" in blob
-                    or "already exists" in blob.lower()
-                    or "이미" in blob and "있습니다" in blob
-                ):
+                lowered = blob.lower()
+                strong = (
+                    "바꾸시겠" in blob
+                    or "덮어쓰" in blob
+                    or "already exists" in lowered
+                    or "replace" in lowered
+                )
+                weak = ("이미" in blob and "있습니다" in blob) or "이(가)" in blob or "(가)" in blob
+                if not (strong or weak):
+                    continue
+                # 다른 프로그램의 확인 창을 잘못 누르지 않도록: 약한 단서는 카카오톡 창일 때만
+                if not strong and kakao_pids and pid not in kakao_pids:
                     continue
                 log.info("덮어쓰기 확인 창을 찾았습니다: %s", blob.strip()[:80])
+                # ① 표준 '예' 버튼(ID 6)
+                try:
+                    button = user32.GetDlgItem(int(win.element_info.handle), DLG_IDYES)
+                    if button:
+                        user32.SendMessageW(button, BM_CLICK, 0, 0)
+                        time.sleep(0.3)
+                        return True
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("덮어쓰기 '예' 버튼 BM_CLICK 실패: %s", exc)
+                # ② 버튼 글자로 찾기
                 for spec in (
-                    {"title_re": "^(예|&?Yes)", "class_name": "Button"},
+                    {"title_re": "^(예|&?Yes|응)", "class_name": "Button"},
                     {"title": "예(&Y)", "class_name": "Button"},
                     {"title": "예(Y)", "class_name": "Button"},
+                    {"title": "&Yes", "class_name": "Button"},
+                    {"title": "Yes", "class_name": "Button"},
                 ):
                     try:
                         button = win.child_window(**spec)
@@ -1187,9 +1242,11 @@ def confirm_overwrite(Desktop, kakao_pids: set, skip_hwnd: int, timeout: float =
                             return True
                     except Exception:  # noqa: BLE001
                         continue
+                # ③ Alt+Y (단추 글자의 밑줄 문자) → Enter
                 try:
                     win.set_focus()
                     send_keys("%y")
+                    time.sleep(0.3)
                     return True
                 except Exception:  # noqa: BLE001
                     send_keys("{ENTER}")
@@ -1544,6 +1601,38 @@ def wait_file_ready(path: Path, before, timeout: float = 40.0) -> bool:
     return False
 
 
+def stash_existing_export(target: Path) -> Optional[Path]:
+    """저장 전에 같은 이름의 예전 파일을 `…txt.prev` 로 옆으로 치운다 (v1.2.6).
+
+    Windows 의 '다른 이름으로 저장' 은 같은 이름 파일이 있으면
+    `"…파일이(가) 이미 있습니다. 바꾸시겠습니까?"` 확인 창을 띄우고,
+    이 창이 뜬 채로 있으면 저장이 진행되지 않아 수집이 멈춥니다.
+    파일을 옆으로 치워 두면 그 창 자체가 뜨지 않습니다.
+    (지웠다가 실패하면 통째로 잃으므로, 지우지 않고 이름만 바꿔 둡니다.)
+    """
+    if not target.exists():
+        return None
+    backup = target.with_name(target.name + ".prev")
+    try:
+        target.replace(backup)  # 같은 이름의 .prev 가 있으면 그것을 덮어쓴다
+        return backup
+    except OSError as exc:
+        log.debug("예전 대화 파일을 옆으로 치우지 못했습니다(무시하고 계속): %s", exc)
+        return None
+
+
+def restore_stashed_export(backup: Optional[Path], target: Path) -> bool:
+    """저장이 실패했을 때 치워 둔 예전 파일을 제자리로 돌린다 (v1.2.6)."""
+    if backup is None or not backup.exists():
+        return False
+    try:
+        backup.replace(target)
+        return True
+    except OSError as exc:
+        log.warning("예전 대화 파일을 되돌리지 못했습니다: %s", exc)
+        return False
+
+
 def export_chat(cfg: dict, win: WinInfo, room_label: str = "") -> Path:
     """창을 포커스하고 Ctrl+S 로 대화를 파일에 저장한 뒤 경로를 돌려준다.
 
@@ -1569,33 +1658,54 @@ def export_chat(cfg: dict, win: WinInfo, room_label: str = "") -> Path:
         raise RuntimeError(focus_failure_message(win.hwnd))
     time.sleep(0.5)
 
-    log.debug("Ctrl+S 전송 → '%s'", win.title)
-    send_keys("^s")
+    # v1.2.6: 같은 이름 파일이 있으면 Windows 가 '이미 있습니다 — 바꾸시겠습니까?' 확인 창을
+    #         띄우고 저장이 거기서 멈춘다. 저장 전에 예전 파일을 옆으로 치워 창 자체를 없앤다.
+    #         (지우지 않고 이름만 바꿔 두고, 저장이 끝나지 않으면 되돌린다)
+    backup = stash_existing_export(target)
+    if backup is not None:
+        log.debug("예전 대화 파일을 %s 로 치우고 저장합니다.", backup.name)
 
-    kakao_pids = {w.pid for w in list_kakao_windows()} | {win.pid}
-    timeout = float(cfg.get("save_dialog_timeout_seconds") or 25)
-    dialog = wait_for_save_dialog(Desktop, kakao_pids, timeout)
-    if dialog is None:
-        raise TimeoutError(
-            "'대화 내용 저장' 대화상자가 뜨지 않았습니다. "
-            "카카오톡 채팅 창이 맞는지, 화면 잠금이 풀려 있는지 확인해 주세요. "
-            "(카카오톡을 새로 켠 뒤 그 방 창을 한 번 열어 두면 대화상자 위치가 초기화됩니다)"
-        )
+    try:
+        log.debug("Ctrl+S 전송 → '%s'", win.title)
+        send_keys("^s")
 
-    method = set_save_path(dialog, str(target))
-    log.debug("저장 경로 입력 방법: %s", method or "실패")
-    time.sleep(0.3)
+        kakao_pids = {w.pid for w in list_kakao_windows()} | {win.pid}
+        timeout = float(cfg.get("save_dialog_timeout_seconds") or 25)
+        dialog = wait_for_save_dialog(Desktop, kakao_pids, timeout)
+        if dialog is None:
+            raise TimeoutError(
+                "'대화 내용 저장' 대화상자가 뜨지 않았습니다. "
+                "카카오톡 채팅 창이 맞는지, 화면 잠금이 풀려 있는지 확인해 주세요. "
+                "(카카오톡을 새로 켠 뒤 그 방 창을 한 번 열어 두면 대화상자 위치가 초기화됩니다)"
+            )
 
-    dialog_hwnd = int(dialog.element_info.handle)
-    pressed = press_save(dialog)
-    log.debug("저장 버튼 누른 방법: %s", pressed or "실패")
+        method = set_save_path(dialog, str(target))
+        log.debug("저장 경로 입력 방법: %s", method or "실패")
+        time.sleep(0.3)
 
-    if cfg.get("overwrite_confirm", True):
-        if confirm_overwrite(Desktop, kakao_pids, skip_hwnd=dialog_hwnd, timeout=6.0):
-            log.debug("덮어쓰기 확인 완료")
+        dialog_hwnd = int(dialog.element_info.handle)
+        pressed = press_save(dialog)
+        log.debug("저장 버튼 누른 방법: %s", pressed or "실패")
 
-    if not wait_file_ready(target, before, timeout=45.0):
-        raise TimeoutError(f"'{target.name}' 파일이 갱신되지 않았습니다. 카카오톡 저장이 취소되었을 수 있습니다.")
+        # 파일을 치우지 못했거나 카카오톡이 늦게 물어보는 경우를 대비한 안전망:
+        # `…이(가) 이미 있습니다. 바꾸시겠습니까? [예(Y)]` → 예.
+        if cfg.get("overwrite_confirm", True):
+            if confirm_overwrite(Desktop, kakao_pids, skip_hwnd=dialog_hwnd, timeout=6.0):
+                log.info("덮어쓰기 확인 창에서 '예'를 눌렀습니다.")
+
+        if not wait_file_ready(target, before, timeout=45.0):
+            raise TimeoutError(f"'{target.name}' 파일이 갱신되지 않았습니다. 카카오톡 저장이 취소되었을 수 있습니다.")
+    except Exception:
+        # 저장이 끝나지 않았으면 치워 둔 예전 파일을 제자리로 돌려 둔다.
+        if restore_stashed_export(backup, target):
+            log.warning("저장이 끝나지 않아 예전 대화 파일을 되돌렸습니다: %s", target.name)
+        raise
+
+    if backup is not None:
+        try:
+            backup.unlink()
+        except OSError as exc:
+            log.debug("치워 둔 예전 파일을 지우지 못했습니다(무시): %s", exc)
 
     log.info("대화 저장 완료: %s", target)
     # v1.2.4: 저장이 끝나면 '대화 내보내기 — 100% 완료되었습니다.' 팝업이 따라 뜬다.
@@ -1640,8 +1750,9 @@ def pick_new_lines(lines: list, room_state: dict) -> tuple:
         return lines[prev_count:], "이어서"
 
     # 파일 앞부분이 잘렸거나 순서가 바뀐 경우: 같은 지점을 뒤에서부터 찾아본다.
-    limit = max(0, len(lines) - 2000)
-    for index in range(len(lines) - 1, limit - 1, -1):
+    # v1.2.5: 마지막 2000줄만 보던 것을 파일 앞부분까지 넓혔다 — 아주 긴 방에서 저장 창이
+    # 밀려 지점을 못 찾고 대화 전체를 다시 올리던 일(→ D1 쓰기 한도 초과)을 막는다.
+    for index in range(len(lines) - 1, -1, -1):
         if line_hash(lines[index]) == prev_hash:
             return lines[index + 1 :], "지점 재탐색"
     return lines, "지점을 찾지 못해 전체 재전송(서버가 중복을 걸러냅니다)"
